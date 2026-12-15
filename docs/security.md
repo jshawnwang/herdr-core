@@ -34,6 +34,14 @@ The one opt-in exception is the [Tailscale listener](tailscale.md):
 off by default, bound to one tailnet IP, WhoIs-allowlisted before
 any RPC, audited, and never through Funnel. Enabled-but-broken
 config leaves it down (degraded) rather than guessing.
+Fork divergence — scoped shares: `hc share create <terminal>` opens a
+separate observe-only endpoint for that one terminal. A guest must present
+the share's capability token; core stores only its hash, the share expires
+by default, and the guest connection is default-deny (filtered list/events,
+forced observe, no send/create/kill/files/machines). This does not change
+the main endpoint: it stays all-or-nothing as described above, and share
+tokens are refused there. Shares are in memory only and end on core
+restart, revoke, expiry or the shared terminal ending.
 
 ## Sessions
 
