@@ -101,6 +101,7 @@ pub fn serve() -> io::Result<()> {
             tokio::spawn(core.clone().run_jobs(jobs));
         }
         crate::remote::start_all(&core);
+        crate::tailscale::start(&core);
         if let Err(err) = crate::network::reload(&core) {
             eprintln!("core: network unavailable: {err}");
         }
@@ -201,7 +202,17 @@ pub(crate) fn hostname() -> String {
 
 /// A connection starts in plain mode (one JSON-RPC message per line);
 /// a successful `hello` with `framed: true` switches it to frames.
-async fn connection(core: Arc<Core>, read: platform::AsyncRead, mut write: Writer) -> io::Result<()> {
+async fn connection(core: Arc<Core>, read: platform::AsyncRead, write: Writer) -> io::Result<()> {
+    connection_as(core, read, write, None).await
+}
+
+/// A connection with an authenticated Tailscale caller (None = local).
+pub(crate) async fn connection_as(
+    core: Arc<Core>,
+    read: platform::AsyncRead,
+    mut write: Writer,
+    tailscale: Option<Arc<crate::tailscale::Caller>>,
+) -> io::Result<()> {
     let mut read = BufReader::new(read);
     let mut line = String::new();
     let plain = std::sync::Mutex::new(None);
@@ -220,7 +231,7 @@ async fn connection(core: Arc<Core>, read: platform::AsyncRead, mut write: Write
         if line.trim().is_empty() {
             continue;
         }
-        let handling = handle(&core, None, None, Some(&plain), line.as_bytes());
+        let handling = handle(&core, None, None, tailscale.as_deref(), Some(&plain), line.as_bytes());
         // An exec ends when its caller goes away.
         let request = serde_json::from_str::<Value>(&line).unwrap_or_default();
         let handled = match request["method"].as_str() {
@@ -268,7 +279,7 @@ async fn connection(core: Arc<Core>, read: platform::AsyncRead, mut write: Write
     }
     // Another core dialing in says who it is in its hello.
     let hello: Value = serde_json::from_str(&line).unwrap_or_default();
-    framed_connection(core, None, hello["params"].clone(), read, write).await
+    framed_connection(core, None, tailscale, hello["params"].clone(), read, write).await
 }
 
 pub(crate) async fn serve_network_peer(
@@ -320,7 +331,7 @@ pub(crate) async fn serve_network_peer(
         peer.verify_incoming_core(&core, &incoming).map_err(io::Error::other)?;
         Some(incoming)
     };
-    let handled = handle(&core, None, None, None, line.as_bytes()).await;
+    let handled = handle(&core, None, None, None, None, line.as_bytes()).await;
     if let Some(reply) = &handled.reply {
         tx.write_all(format!("{reply}\n").as_bytes()).await?;
     }
@@ -333,12 +344,13 @@ pub(crate) async fn serve_network_peer(
     if let Some(identity) = verified_identity {
         params["core"] = serde_json::to_value(identity)?;
     }
-    framed_connection(core, Some(peer), params, read, tx).await
+    framed_connection(core, Some(peer), None, params, read, tx).await
 }
 
 async fn framed_connection(
     core: Arc<Core>,
     network: Option<&crate::network::Peer>,
+    tailscale: Option<Arc<crate::tailscale::Caller>>,
     hello: Value,
     mut read: impl tokio::io::AsyncRead + Unpin,
     write: impl tokio::io::AsyncWrite + Send + Unpin + 'static,
@@ -352,7 +364,7 @@ async fn framed_connection(
     // It ends when it closes, can't be written to, or stopped reading so long
     // that its replies passed `MAX_CONTROL`.
     let result = tokio::select! {
-        result = read_frames(&core, &conn, &mut read, network) => result,
+        result = read_frames(&core, &conn, &mut read, network, tailscale.as_deref()) => result,
         () = crate::network::peer_closed(network) => Ok(()),
         _ = &mut writer => Ok(()),
         () = conn.end.notified() => Ok(()),
@@ -478,6 +490,7 @@ async fn read_frames(
     conn: &Arc<Conn>,
     read: &mut (impl tokio::io::AsyncRead + Unpin),
     network: Option<&crate::network::Peer>,
+    tailscale: Option<&crate::tailscale::Caller>,
 ) -> io::Result<()> {
     let u16_at = |p: &[u8], i: usize| u16::from_le_bytes([p[i], p[i + 1]]);
     let mut inflight = Inflight::default();
@@ -507,12 +520,14 @@ async fn read_frames(
                 let pending = crate::api::begin_read(conn, &request);
                 let (core, conn) = (core.clone(), conn.clone());
                 let call_peer = network.cloned();
+                let call_tailscale = tailscale.cloned();
                 let lifecycle = matches!(request["method"].as_str(), Some("server.stop" | "server.restart"));
                 let call = async move {
                     if lifecycle && call_peer.as_ref().is_some_and(|peer| !peer.trusted()) {
                         return;
                     }
-                    let handled = handle(&core, Some(&conn), call_peer.as_ref(), None, &payload).await;
+                    let handled =
+                        handle(&core, Some(&conn), call_peer.as_ref(), call_tailscale.as_ref(), None, &payload).await;
                     drop(pending);
                     finish_handled(
                         &core,
@@ -656,6 +671,7 @@ async fn handle(
     core: &Arc<Core>,
     conn: Option<&Arc<Conn>>,
     peer: Option<&crate::network::Peer>,
+    tailscale: Option<&crate::tailscale::Caller>,
     plain: Option<&std::sync::Mutex<Option<api::PlainSub>>>,
     message: &[u8],
 ) -> Handled {
@@ -668,12 +684,40 @@ async fn handle(
         let err = RpcError::invalid_request("missing method");
         return reply(rpc::response(request["id"].clone(), Err(err)));
     };
-    let call = api::Call { core, conn, peer, plain, can_wait: true };
+    let call = api::Call { core, conn, peer, tailscale, plain, can_wait: true };
     let params = crate::remote::from_peer(core, conn, request["params"].clone());
     let network = conn.is_some_and(|conn| conn.network);
     let admin_invite = matches!(method, "network.invite.create" | "network.invite.list" | "network.invite.cancel");
     let route = crate::remote::route(core, method, &params);
+    // Tailscale identity at dispatch: audit every method, authorize
+    // before routing/dispatch (full minus admin, this core only).
+    let tailscale_denied = tailscale.and_then(|caller| {
+        crate::tailscale::audit(
+            caller.peer,
+            Some(&caller.identity),
+            "method",
+            &format!("method={method} class={}", crate::tailscale::method_class(method)),
+        );
+        let routed = matches!(route, Ok(Some(_)));
+        let again_hello = conn.is_some() && method == "hello";
+        let principal = crate::access::Principal::TailscalePeer {
+            peer: caller.peer,
+            identity: caller.identity.clone(),
+            via: caller.via.clone(),
+        };
+        let cut_key = crate::access::CutRegistry::key(&caller.identity, None);
+        if crate::access::cut_registry().is_cut(&cut_key) {
+            Some("this tailscale identity was revoked".to_string())
+        } else if again_hello {
+            Some("hello is unavailable over a tailscale line".to_string())
+        } else {
+            crate::access::authorize(&principal, method, &params, routed).err()
+        }
+    });
     let result = match route {
+        _ if tailscale_denied.is_some() => {
+            Err(RpcError::new("denied", tailscale_denied.unwrap(), "this core only; admin stays local"))
+        }
         _ if method == "network.reload" => match plain {
             Some(_) => {
                 crate::network::reload(core).map(|()| Value::Null).map_err(|e| RpcError::internal(e.to_string()))

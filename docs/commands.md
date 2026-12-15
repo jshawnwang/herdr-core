@@ -35,6 +35,8 @@ Talk to programs
   put <t> <file>              send a file beside it, print where it landed
 
 Machines
+  tailscale enable|status|allow|pair
+                              opt-in tailnet listener here (WhoIs allowlist)
   machine add|ls|login|update|rename|rm   machines over SSH or a command
                               (--via 'fly ssh console -a x --pty=false -C')
 
@@ -609,6 +611,80 @@ Options:
 
 ```text
 Usage: hc server stop [OPTIONS]
+
+Options:
+      --json  JSON output even in a terminal
+  -h, --help  Print help
+```
+
+## hc tailscale
+
+```text
+Opt-in Tailscale listener on this machine (peer side)
+
+Usage: hc tailscale [OPTIONS] <COMMAND>
+
+Commands:
+  enable  Enable the listener: set [tailscale] bind + enabled, validated
+  status  Show listener state: disabled, degraded + reason, or configured
+  allow   Allow a WhoIs identity dimension (or --remove it: revocation)
+  pair    Pairing bootstrap (design only, not implemented)
+  help    Print this message or the help of the given subcommand(s)
+
+Options:
+      --json  JSON output even in a terminal
+  -h, --help  Print help
+```
+
+## hc tailscale allow
+
+```text
+Allow a WhoIs identity dimension (or --remove it: revocation)
+
+Usage: hc tailscale allow [OPTIONS] <KIND> <VALUE>
+
+Arguments:
+  <KIND>   user | device | tag | capability
+  <VALUE>  
+
+Options:
+      --json    JSON output even in a terminal
+      --remove  
+  -h, --help    Print help
+```
+
+## hc tailscale enable
+
+```text
+Enable the listener: set [tailscale] bind + enabled, validated
+
+Usage: hc tailscale enable [OPTIONS]
+
+Options:
+      --bind <BIND>  This machine's tailnet IP (`tailscale ip -4`), optionally :port
+      --json         JSON output even in a terminal
+      --port <PORT>  
+  -h, --help         Print help
+```
+
+## hc tailscale pair
+
+```text
+Pairing bootstrap (design only, not implemented)
+
+Usage: hc tailscale pair [OPTIONS]
+
+Options:
+      --json  JSON output even in a terminal
+  -h, --help  Print help
+```
+
+## hc tailscale status
+
+```text
+Show listener state: disabled, degraded + reason, or configured
+
+Usage: hc tailscale status [OPTIONS]
 
 Options:
       --json  JSON output even in a terminal

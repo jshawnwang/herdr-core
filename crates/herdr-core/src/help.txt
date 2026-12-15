@@ -25,6 +25,8 @@ Talk to programs
   put <t> <file>              send a file beside it, print where it landed
 
 Machines
+  tailscale enable|status|allow|pair
+                              opt-in tailnet listener here (WhoIs allowlist)
   machine add|ls|login|update|rename|rm   machines over SSH or a command
                               (--via 'fly ssh console -a x --pty=false -C')
 

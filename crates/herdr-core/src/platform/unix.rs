@@ -1021,3 +1021,35 @@ pub mod console {
         (n > 0).then(|| buf[..n as usize].to_vec())
     }
 }
+
+/// tailscaled LocalAPI WhoIs over its Unix socket: minimal HTTP/1.1
+/// GET, no SDK. Returns the body on 200; errors deny upstream.
+pub fn tailscale_whois(socket: &Path, peer: std::net::SocketAddr) -> Result<String, String> {
+    use std::io::{Read, Write};
+    let mut stream = std::os::unix::net::UnixStream::connect(socket)
+        .map_err(|e| format!("whois: cannot connect {}: {e}", socket.display()))?;
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+    let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(5)));
+    // LocalAPI requires this Host value; it is not a real hostname.
+    let request = format!(
+        "GET {} HTTP/1.1\r\nHost: local-tailscaled.sock\r\nConnection: close\r\n\r\n",
+        crate::tailscale::whois_request_target(peer)
+    );
+    stream.write_all(request.as_bytes()).map_err(|e| format!("whois: write failed: {e}"))?;
+    let mut raw = String::new();
+    stream.read_to_string(&mut raw).map_err(|e| format!("whois: read failed: {e}"))?;
+    let (head, body) = raw.split_once("\r\n\r\n").ok_or("whois: malformed LocalAPI response")?;
+    let status = head.lines().next().unwrap_or("");
+    if !status.contains(" 200") {
+        return Err(format!("whois: LocalAPI answered {status:?}"));
+    }
+    if head.to_ascii_lowercase().contains("transfer-encoding: chunked") {
+        return Err("whois: chunked LocalAPI response not supported".into());
+    }
+    Ok(body.to_string())
+}
+
+pub fn tailscale_split(stream: tokio::net::TcpStream) -> (AsyncRead, AsyncWrite) {
+    let (r, w) = stream.into_split();
+    (AsyncRead::Tcp(r), AsyncWrite::Tcp(w))
+}

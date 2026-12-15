@@ -18,6 +18,7 @@ mod network;
 mod output;
 mod run;
 mod server;
+mod tailscale;
 mod update;
 use file::*;
 use machine::*;
@@ -25,6 +26,7 @@ use network::*;
 use output::*;
 use run::*;
 use server::*;
+use tailscale::*;
 use update::*;
 
 #[derive(Parser)]
@@ -84,6 +86,11 @@ enum Cmd {
     Server {
         #[command(subcommand)]
         action: ServerCmd,
+    },
+    /// Opt-in Tailscale listener on this machine (peer side).
+    Tailscale {
+        #[command(subcommand)]
+        action: TailscaleCmd,
     },
     /// Other machines.
     Machine {
@@ -663,6 +670,7 @@ fn run(cmd: Option<Cmd>, json: bool, asked: bool) -> Result<Option<Out>, RpcErro
         }
         Cmd::Update { from: Some(from), force, .. } => update(&paths, &from, force)?,
         Cmd::Machine { action } => machine(&paths, action, call)?,
+        Cmd::Tailscale { action } => tailscale(&paths, action)?,
         Cmd::File { action } => match file(action, asked, call)? {
             Some(out) => out,
             None => return Ok(None),
