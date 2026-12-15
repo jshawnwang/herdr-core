@@ -508,7 +508,10 @@ fn adding_says_what_went_wrong_and_saves_nothing() {
     assert_eq!(kind(&["add", "rohan", "--name", "again"]), "already_added");
     // The same core reached at another address: a copy of rohan's disk.
     let (_, copy) = s.err(&["--json", "machine", "add", "can@rohan-copy", "--name", "copy"]);
-    assert!(copy["error"]["message"].as_str().unwrap().contains("looks like a copy of rohan"), "{copy}");
+    assert_eq!(copy["error"]["kind"], "already_added", "{copy}");
+    let copy_message = copy["error"]["message"].as_str().unwrap();
+    assert!(copy_message.contains("answers as rohan's core"), "{copy}");
+    assert!(copy_message.contains("already added via ssh"), "{copy}");
     for bad in ["Rohan", "t7", "a b", "-x", ""] {
         assert_eq!(kind(&["add", "rohan", &format!("--name={bad}")]), "invalid_params", "{bad:?}");
     }
