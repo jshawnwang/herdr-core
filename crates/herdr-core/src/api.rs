@@ -686,13 +686,25 @@ fn free_name(core: &Core, st: &crate::runtime::State, name: &str) -> Result<(), 
 }
 
 async fn machine_add(core: Ctx<'_>, p: MachineAddParams) -> Result<crate::machines::Machine, RpcError> {
-    let (target, via) = match (p.target, p.via) {
-        (Some(target), None) => (crate::machines::ssh_target(target), false),
-        (None, Some(command)) => (command, true),
-        _ => return Err(RpcError::invalid_params("give either target or via")),
+    if p.pair.is_some() {
+        return Err(RpcError::new(
+            "unavailable",
+            "pairing is design-only, not implemented yet",
+            "ask the peer to `hc tailscale allow` this device/user, then add without --pair",
+        ));
+    }
+    if p.port.is_some() && p.tailscale.is_none() {
+        return Err(RpcError::invalid_params("--port needs --tailscale"));
+    }
+    let (target, via, port) = match (p.target, p.via, p.tailscale) {
+        (Some(target), None, None) => (crate::machines::ssh_target(target), false, None),
+        (None, Some(command), None) => (command, true, None),
+        (None, None, Some(host)) => (host, false, Some(p.port.unwrap_or(crate::tailscale::DEFAULT_PORT))),
+        _ => return Err(RpcError::invalid_params("give a target, --via, or --tailscale")),
     };
-    let to = crate::machines::Reach { target: &target, via };
+    let to = crate::machines::Reach { target: &target, via, port };
     crate::machines::check_target(to)?;
+    crate::machines::check_dial_session(to, p.session.as_deref())?;
     if let Some(session) = &p.session {
         crate::addr::check_name(session)?;
     }
@@ -717,6 +729,8 @@ async fn machine_add(core: Ctx<'_>, p: MachineAddParams) -> Result<crate::machin
         name: name(&st)?,
         target,
         via,
+        route: port.map(|_| "tailscale".to_string()),
+        port,
         temporary: p.temporary,
         session: p.session,
         id,
@@ -732,11 +746,19 @@ async fn machine_add(core: Ctx<'_>, p: MachineAddParams) -> Result<crate::machin
     if let Some(m) = st.machines.iter().find(|m| m.id == machine.id) {
         // Reached another way yet the same core: a copy of that machine's disk
         // whose system kept its machine id (some container images).
-        if (m.target.as_str(), m.via) != (machine.target.as_str(), machine.via) {
+        if (m.target.as_str(), m.via, m.route_kind()) != (machine.target.as_str(), machine.via, machine.route_kind()) {
+            // Same core by two routes (e.g. ssh and tailscale): one entry
+            // per core for now; switching routes = rm, then add. A
+            // shadowed-peer/fallback-route model is a follow-up.
             return Err(RpcError::new(
                 "already_added",
-                format!("{} answers as {}'s core: it looks like a copy of {}", machine.target, m.name, m.name),
-                "on the copy, stop hc and delete its core.json in hc's state folder, then add it again",
+                format!(
+                    "{} answers as {}'s core (already added via {}): one route per core for now",
+                    machine.target,
+                    m.name,
+                    m.route_kind()
+                ),
+                format!("to switch routes: hc machine rm {}, then add it again", m.name),
             ));
         }
         return Err(RpcError::new(
@@ -944,7 +966,7 @@ async fn machine_rm(core: Ctx<'_>, p: MachineRmParams) -> Result<RemoveResult, R
         let gone = st.machines.remove(i);
         crate::remote::forget(core, &mut st, &gone.id);
         crate::machines::save(&core.paths.state, &st.machines);
-        let last_on_target = !st.machines.iter().any(|m| m.target == gone.target);
+        let last_on_target = !gone.is_tailscale() && !st.machines.iter().any(|m| m.target == gone.target);
         drop(st);
         if last_on_target {
             crate::machines::logout(&core.paths, gone.reach());

@@ -22,7 +22,7 @@ the source of truth for herdr-core itself.
 | Patch | Files | Why | Upstream-able? |
 | --- | --- | --- | --- |
 | Fork maintenance doc | `docs/fork.md` | This runbook: patch list, sync and release procedure | No — fork-only |
-| Tailscale peer listener | `crates/herdr-core/src/tailscale.rs`, `cli/tailscale.rs`, config/server/api/platform seams, `docs/tailscale.md` | Opt-in tailnet listener in hc (WhoIs allowlist, identity at dispatch), refs #3; design upstream herdrdev/herdr-core#644 | Yes — shaped to move upstream unchanged; no upstream PR without owner go |
+| Tailscale machine route (peer listener + local dial) | `crates/herdr-core/src/tailscale.rs`, `cli/tailscale.rs`, config/server/api/platform seams, `docs/tailscale.md` | Opt-in tailnet listener in hc (WhoIs allowlist, identity at dispatch) + `machine add --tailscale` TCP dial with core-id pin, refs #3/#4; design upstream herdrdev/herdr-core#644 | Yes — shaped to move upstream unchanged; no upstream PR without owner go |
 | Fork dev build | `.github/workflows/fork-dev.yml`, `scripts/publish-fork-dev.sh` | Build static musl `hc` (linux x86_64 + aarch64) in CI and publish a rolling `dev` prerelease with stable download URLs | No — fork-only; upstream releases stay tag-driven |
 
 When a patch is added, add a row here in the same pull request. When

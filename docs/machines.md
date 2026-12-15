@@ -15,7 +15,35 @@ at startup, after the core's own enable attempt, and about every minute.
 Until the first check finishes, the result is null.
 This reports logout protection, not survival across a reboot.
 
-[Back to the README](../README.md) · [Command reference](commands.md#hc-machine) · [Tailscale listener](tailscale.md) (peer side; dialing a machine over Tailscale is a later slice)
+[Back to the README](../README.md) · [Command reference](commands.md#hc-machine) · [Tailscale](tailscale.md) (peer listener + dialing a machine over Tailscale)
+
+## Add a machine over Tailscale
+
+On that machine, opt in once (`hc tailscale enable`, allowlist — see
+[Tailscale](tailscale.md)). Here:
+
+```sh
+hc machine add --tailscale box.example.ts.net --name box   # --port 7420 default
+hc machine ls          # route=tailscale
+hc run --on box -- htop
+hc exec --on box -- uname -a
+```
+
+This core dials TCP to the peer's tailnet listener and speaks the same
+framed hello as the SSH pipe; the peer checks this device's tailnet
+identity (WhoIs allowlist) before any RPC. No ssh, no password, and no
+tailscaled LocalAPI on this side — on a phone, the local hc dials
+through the Tailscale app VPN. The peer's core id from hello is pinned
+in the machine record and checked on every reconnect: a renamed or
+reassigned host answering as a different core is refused, not adopted.
+If the peer denies this identity, the machine shows `unreachable`
+with the peer's `denied`/`unavailable` reason and retries slowly;
+`hc machine login box` reconnects once the peer allows you.
+`rename`/`rm` work as for SSH machines; `update` is refused (update it
+on that machine). One route per core for now: adding the same core
+over SSH and Tailscale is refused plainly — remove, then add, to
+switch. Shadowed-peer/fallback routes are a follow-up. Pairing
+(`--pair <code>`) is design-only and refused plainly until its slice.
 
 ## Add a machine over SSH
 

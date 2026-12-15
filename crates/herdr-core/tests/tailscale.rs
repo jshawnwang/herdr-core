@@ -181,3 +181,182 @@ fn tailscale_cli_enable_status_allow_and_degraded() {
     // Pair is design-only.
     assert!(!s.hc(&["tailscale", "pair"]).status.success());
 }
+
+/// Slice B dial side, PARTIAL: two isolated cores, peer listener on
+/// loopback with mock WhoIs; local hc adds it over "tailscale" (TCP).
+/// Real tailnet + phone VPN leg is UNVERIFIED here.
+#[test]
+fn tailscale_dial_add_list_exec_run_events_attach_deny_mismatch() {
+    let peer = Session::new();
+    let local = Session::new();
+    let mode = Arc::new(Mutex::new("allow"));
+    let whois = peer.root.join("whois.sock");
+    mock_whois(whois.clone(), mode.clone());
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let config_dir = peer.root.join("config/herdr-core");
+    std::fs::create_dir_all(&config_dir).unwrap();
+    std::fs::write(
+        config_dir.join("config.toml"),
+        format!(
+            "[tailscale]\nenabled = true\nbind = \"127.0.0.1\"\nport = {port}\nwhois_socket = {:?}\nallow_users = [\"a@example.com\"]\n",
+            whois.display().to_string()
+        ),
+    )
+    .unwrap();
+    peer.json(&["server", "start"]);
+    let port_s = port.to_string();
+
+    // Pairing is design-only: refused plainly, nothing added.
+    let (_, err) = local.err(&[
+        "--json",
+        "machine",
+        "add",
+        "--tailscale",
+        "127.0.0.1",
+        "--port",
+        &port_s,
+        "--name",
+        "box",
+        "--pair",
+        "123456",
+    ]);
+    assert_eq!(err["error"]["kind"], "unavailable", "{err}");
+
+    // --session with --tailscale is refused, never silently ignored:
+    // the listener serves its core's session.
+    let (_, err) = local.err(&[
+        "--json",
+        "machine",
+        "add",
+        "--tailscale",
+        "127.0.0.1",
+        "--port",
+        &port_s,
+        "--name",
+        "box",
+        "--session",
+        "other",
+    ]);
+    assert_eq!(err["error"]["kind"], "invalid_params", "{err}");
+    assert!(err.to_string().contains("--session does not apply"), "{err}");
+    assert_eq!(local.json(&["machine", "ls"])["machines"].as_array().unwrap().len(), 0);
+
+    // Deny surfaces plainly at add time (peer allowlist), nothing saved.
+    *mode.lock().unwrap() = "deny";
+    let (_, err) =
+        local.err(&["--json", "machine", "add", "--tailscale", "127.0.0.1", "--port", &port_s, "--name", "box"]);
+    assert_eq!(err["error"]["kind"], "denied", "{err}");
+    assert_eq!(local.json(&["machine", "ls"])["machines"].as_array().unwrap().len(), 0);
+
+    // Allow: add pins the peer core id; ls shows route=tailscale.
+    *mode.lock().unwrap() = "allow";
+    let added = local.json(&["machine", "add", "--tailscale", "127.0.0.1", "--port", &port_s, "--name", "box"]);
+    assert_eq!(added["route"], "tailscale", "{added}");
+    assert_eq!(added["port"], port, "{added}");
+    assert!(!added["id"].as_str().unwrap().is_empty(), "{added}");
+    wait_until("connected", || local.json(&["machine", "ls"])["machines"][0]["state"] == "connected");
+    let listed = local.json(&["machine", "ls"])["machines"][0].clone();
+    assert_eq!(listed["route"], "tailscale", "{listed}");
+
+    // exec + run through the local core to the peer.
+    let out = local.hc(&["exec", "--on", "box", "echo", "hi-tailscale"]);
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "hi-tailscale\n", "{}", String::from_utf8_lossy(&out.stderr));
+    let out = local.hc(&["run", "--on", "box", "sh", "-c", "echo ran-on-box"]);
+    assert!(String::from_utf8_lossy(&out.stdout).contains("ran-on-box"), "{}", String::from_utf8_lossy(&out.stdout));
+
+    // Peer terminal visible through local; events subscribe; framed attach.
+    let tid = run(&local, &["--on", "box", "sleep", "100"]);
+    assert!(tid.starts_with("box/"), "{tid}");
+    wait_until("box terminal listed", || local.json(&["ls"]).to_string().contains(&tid));
+    let mut conn = local.connect();
+    let r = conn.call(1, "events.subscribe", json!({}));
+    assert!(r["result"].is_object(), "{r}");
+    let list = conn.call(2, "terminal.list", json!({}));
+    assert!(list.to_string().contains(&tid), "{list}");
+    let mut framed = common::framed::Framed::open(&local);
+    let r = framed.call("terminal.attach", json!({"terminal": tid, "cols": 80, "rows": 24}));
+    assert!(r["result"].is_object() || r["error"]["data"]["kind"] != "denied", "{r}");
+
+    // Deny after add: plain unreachable state with the peer kind, no storm
+    // (slow backoff in supervise; here just the surfaced state).
+    *mode.lock().unwrap() = "deny";
+    local.hc(&["server", "restart"]);
+    wait_until("denied state", || {
+        let m = local.json(&["machine", "ls"])["machines"][0].clone();
+        m["state"] == "unreachable" && m["why"].as_str().is_some_and(|w| w.contains("denied"))
+    });
+    // login = reconnect; once allowed again it reconnects.
+    *mode.lock().unwrap() = "allow";
+    local.json(&["machine", "login", "box"]);
+    wait_until("reconnected", || local.json(&["machine", "ls"])["machines"][0]["state"] == "connected");
+
+    // Core-id mismatch refused: point the record at a different core
+    // (second peer on another port) by editing machines.json's port; the
+    // pinned id no longer matches who answers.
+    let other = Session::new();
+    let whois2 = other.root.join("whois.sock");
+    mock_whois(whois2.clone(), Arc::new(Mutex::new("allow")));
+    let port2 = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let cfg2 = other.root.join("config/herdr-core");
+    std::fs::create_dir_all(&cfg2).unwrap();
+    std::fs::write(
+        cfg2.join("config.toml"),
+        format!(
+            "[tailscale]\nenabled = true\nbind = \"127.0.0.1\"\nport = {port2}\nwhois_socket = {:?}\nallow_users = [\"a@example.com\"]\n",
+            whois2.display().to_string()
+        ),
+    )
+    .unwrap();
+    other.json(&["server", "start"]);
+    local.hc(&["server", "stop"]);
+    let state = local.root.join("state/herdr-core/test/machines.json");
+    let saved = std::fs::read_to_string(&state).unwrap_or_else(|_| {
+        // Find machines.json wherever this session keeps it.
+        let mut found = String::new();
+        for e in walk(&local.root) {
+            if e.ends_with("machines.json") {
+                found = e;
+            }
+        }
+        std::fs::read_to_string(found).unwrap()
+    });
+    assert!(saved.contains("\"route\": \"tailscale\""), "{saved}");
+    let edited = saved.replace(&format!("\"port\": {port}"), &format!("\"port\": {port2}"));
+    assert_ne!(edited, saved);
+    // Write back to the same file we read.
+    let path = if state.exists() {
+        state
+    } else {
+        walk(&local.root).into_iter().find(|e| e.ends_with("machines.json")).unwrap().into()
+    };
+    std::fs::write(&path, edited).unwrap();
+    local.json(&["server", "start"]);
+    wait_until("mismatch refused", || {
+        let m = local.json(&["machine", "ls"])["machines"][0].clone();
+        m["state"] == "unreachable" && m["why"].as_str().is_some_and(|w| w.contains("different core"))
+    });
+
+    // rename + rm like other routes.
+    local.json(&["machine", "rename", "box", "box2"]);
+    assert_eq!(local.json(&["machine", "ls"])["machines"][0]["name"], "box2");
+    local.json(&["machine", "rm", "box2"]);
+    assert_eq!(local.json(&["machine", "ls"])["machines"].as_array().unwrap().len(), 0);
+}
+
+fn walk(root: &std::path::Path) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for e in entries.flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else {
+                    out.push(p.display().to_string());
+                }
+            }
+        }
+    }
+    out
+}

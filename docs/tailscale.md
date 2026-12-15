@@ -1,10 +1,11 @@
-# Tailscale listener (peer side)
+# Tailscale machine route
 
-Opt-in: this machine's core listens on its tailnet IP and admits
-peers by Tailscale WhoIs identity. Clients keep talking to their
-local hc; a local hc dialing this machine over Tailscale is the
-other slice (dialing a machine over Tailscale, not yet). Design
-discussion upstream: herdrdev/herdr-core#644.
+Opt-in both sides. Peer side: this machine's core listens on its
+tailnet IP and admits peers by Tailscale WhoIs identity. Local side:
+`hc machine add --tailscale <host>` dials that listener over TCP, so
+the peer appears in `machine.list` like an SSH machine and clients
+keep talking to their local hc. Design discussion upstream:
+herdrdev/herdr-core#644.
 
 [Back to the README](../README.md) · [Machines](machines.md) ·
 [Security](security.md) · [Commands](commands.md)
@@ -104,10 +105,42 @@ Grant only the intended sources to this host's port, e.g.:
 Never expose this port through Tailscale Funnel: hc RPC is
 shell-equivalent.
 
+## Dial side (local hc)
+
+```sh
+hc machine add --tailscale box.example.ts.net --name box  # --port 7420 default
+hc machine ls     # route=tailscale, state, why when down
+```
+
+TCP dial + the existing framed hello; no LocalAPI, no ssh, no
+password on this side (a phone's local hc dials through the
+Tailscale app VPN). The peer core id from hello is pinned in
+`machines.json` (`route: "tailscale"`, `port`) and checked on
+reconnect — a different core answering at that host is refused.
+Peer `denied`/`unavailable` surfaces as the machine's plain
+`unreachable` reason with slow retry, never a dial storm;
+`hc machine login <name>` reconnects. Old `machines.json` records
+(no `route`/`port`) load as SSH/via exactly as before. One route
+per core: the same core over SSH + Tailscale is refused with a
+remove-then-add hint; shadowed-peer/fallback handling is a
+follow-up. `--pair <code>` is design-only and refused plainly.
+`--session` does not apply to `--tailscale` and is refused, never
+silently ignored: the listener serves the session its core runs in
+(run the peer core in that session, or give another session's
+listener a different `--port`); a hand-edited `machines.json` record
+with both is refused at dial time the same way. Host validation is
+syntactic only (any DNS name or IP): identity is the peer's WhoIs
+allowlist check plus the core-id pin above, trust-on-first-use at
+`machine add`; there is no TLS — confidentiality/integrity come from
+the tailnet (WireGuard), so only dial hosts your tailnet/ACL mean.
+
 ## Limits
 
-- Real tailnet verification needs a real tailnet host (tailscaled
-  WhoIs, MagicDNS, ACL). Loopback + mock WhoIs evidence is partial.
+- Real tailnet verification needs real tailnet hosts (tailscaled
+  WhoIs, MagicDNS, ACL) and, for the phone leg, a real device with
+  the Tailscale app VPN. Loopback + mock WhoIs evidence (two
+  isolated cores, add/list/exec/run/events/attach, deny, core-id
+  mismatch) is partial.
 - macOS: the LocalAPI socket path may differ; set `whois_socket`.
   Unverified.
 - Windows: tailscaled LocalAPI is a named pipe, not implemented;

@@ -556,6 +556,8 @@ impl Network {
                     name,
                     target,
                     via: false,
+                    route: None,
+                    port: None,
                     temporary,
                     session: None,
                     id: expected_id.clone(),
