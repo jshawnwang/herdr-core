@@ -109,6 +109,13 @@ hc exec --on vps git status             # short command, exact output
 hc file edit --on vps /srv/app/x.rs --old 'a' --new 'b'
 ```
 
+A machine can also opt in to being reached over Tailscale: on that
+machine `hc tailscale enable` + `hc tailscale allow` (WhoIs allowlist,
+`hc tailscale status` shows degraded reasons); the peer is then added
+like other machines. Never enable it or widen its allowlist unless the
+user asked — it exposes shell-equivalent RPC to allowlisted tailnet
+peers.
+
 ## Clean up and stay safe
 
 - Kill and remove only terminals you started, once you have their results.
