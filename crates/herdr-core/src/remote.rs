@@ -233,6 +233,8 @@ pub struct MachineView {
     /// This machine is a member of your network.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub network: bool,
+    /// How it is reached: ssh, via, network, or tailscale.
+    pub route: String,
     /// connecting, connected, needs_login, needs_update, unreachable, blocked or inbound_only.
     pub state: String,
     /// Since when it is not connected (ms since the epoch).
@@ -271,6 +273,7 @@ pub fn view(st: &State, m: &Machine) -> MachineView {
     MachineView {
         machine: m.clone(),
         network: m.is_network(),
+        route: m.route_kind().into(),
         state: state.into(),
         since_ms,
         why,
@@ -454,6 +457,18 @@ async fn supervise(core: Arc<Core>, mut id: String) {
                 continue;
             }
             Err(e) if e.kind == "incompatible" => down(&mut core.lock(), "needs_update".into()),
+            // Peer said denied/unavailable (allowlist): plain state, slow
+            // retry like needs_login — no dial storm against the peer.
+            Err(e) if matches!(e.kind.as_str(), "denied" | "unavailable") && m.is_tailscale() => {
+                down(&mut core.lock(), format!("{}: {}", e.kind, e.message));
+                login_backoff = Duration::from_secs(match login_backoff.as_secs() {
+                    0 => 120,
+                    120 => 300,
+                    _ => 600,
+                });
+                tokio::time::sleep(login_backoff).await;
+                continue;
+            }
             Err(e) => down(&mut core.lock(), e.message),
         }
         let network = m.is_network().then(|| core.network()).flatten();

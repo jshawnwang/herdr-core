@@ -579,6 +579,23 @@
             "description": "What this core calls it: `rohan` in `rohan/t7`.",
             "type": "string"
           },
+          "port": {
+            "description": "Tailscale listener port on the peer (default 7420 when added).",
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "route": {
+            "description": "Route kind: \"tailscale\" (TCP dial to target:port); absent in old\nrecords, where via/network-target/ssh says it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "session": {
             "description": "The hc session there (null: its default).",
             "type": [
@@ -700,6 +717,20 @@
               "null"
             ]
           },
+          "port": {
+            "description": "Tailscale listener port on the peer (default 7420 when added).",
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "route": {
+            "description": "How it is reached: ssh, via, network, or tailscale.",
+            "type": "string"
+          },
           "session": {
             "description": "The hc session there (null: its default).",
             "type": [
@@ -758,6 +789,7 @@
           "id",
           "host",
           "version",
+          "route",
           "state"
         ],
         "type": "object"
@@ -5586,11 +5618,50 @@
           }
         },
         {
+          "description": "One-time pairing code from `hc tailscale pair` there. Design-only:\npairing is not implemented yet, and this is refused plainly rather\nthan silently ignored. No password auth exists.",
+          "name": "pair",
+          "required": false,
+          "schema": {
+            "description": "One-time pairing code from `hc tailscale pair` there. Design-only:\npairing is not implemented yet, and this is refused plainly rather\nthan silently ignored. No password auth exists.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "The peer's tailscale listener port (default 7420).",
+          "name": "port",
+          "required": false,
+          "schema": {
+            "description": "The peer's tailscale listener port (default 7420).",
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        {
           "description": "The hc session on that machine (default: its default).",
           "name": "session",
           "required": false,
           "schema": {
             "description": "The hc session on that machine (default: its default).",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "Reach it over Tailscale instead of ssh: the peer's MagicDNS name or\ntailnet IP, where its hc has `hc tailscale enable` on. This core\ndials TCP there (on a phone, through the Tailscale app VPN); the\npeer checks this device's tailnet identity against its allowlist.",
+          "name": "tailscale",
+          "required": false,
+          "schema": {
+            "description": "Reach it over Tailscale instead of ssh: the peer's MagicDNS name or\ntailnet IP, where its hc has `hc tailscale enable` on. This core\ndials TCP there (on a phone, through the Tailscale app VPN); the\npeer checks this device's tailnet identity against its allowlist.",
             "type": [
               "string",
               "null"

@@ -662,6 +662,8 @@ impl Network {
                     name: member.name,
                     target,
                     via: false,
+                    route: None,
+                    port: None,
                     temporary: member.inbound == "nobody"
                         || member.key.parse::<EndpointId>().ok().is_some_and(|k| hidden.contains(&k)),
                     session: None,
@@ -672,6 +674,7 @@ impl Network {
                     logout_linger_user: None,
                 },
                 network: true,
+                route: "network".into(),
                 state: if member.blocked { "blocked" } else { "inbound_only" }.into(),
                 since_ms: None,
                 why: None,

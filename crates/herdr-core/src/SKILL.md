@@ -27,7 +27,7 @@ of them and take over. Exact flags: `hc <command> --help`.
 - **Waiting.** `hc wait` returns when something happens: a child's news, a
   message to you, a program exiting, or a line you're waiting for. Never use
   sleep or polling loops.
-- **Machines.** Another computer you reach over SSH (`hc machine add`).
+- **Machines.** Another computer you reach over SSH or Tailscale (`hc machine add`, `hc machine add --tailscale <host>`).
   The same commands work there with `--on <machine>`. If an SSH entry and a
   herd device share a name, use `hc machine rm --ssh <name>` to remove the SSH entry.
 
@@ -103,6 +103,7 @@ use hc for files there.
 
 ```sh
 hc machine add vps                       # an ssh host; --via <cmd>, --hidden for sandboxes
+hc machine add --tailscale box.ts.net    # or over Tailscale (peer opted in: hc tailscale enable)
 hc run --on vps --cwd /srv/app cargo test
 hc ls --on vps                          # terminal addresses like vps/t7 (check `where` for app tabs)
 hc exec --on vps git status             # short command, exact output
@@ -111,8 +112,8 @@ hc file edit --on vps /srv/app/x.rs --old 'a' --new 'b'
 
 A machine can also opt in to being reached over Tailscale: on that
 machine `hc tailscale enable` + `hc tailscale allow` (WhoIs allowlist,
-`hc tailscale status` shows degraded reasons); the peer is then added
-like other machines. Never enable it or widen its allowlist unless the
+`hc tailscale status` shows degraded reasons); here it is added with
+`hc machine add --tailscale <host>` and used like other machines. Never enable it or widen its allowlist unless the
 user asked — it exposes shell-equivalent RPC to allowlisted tailnet
 peers.
 ## Share one terminal, observe-only

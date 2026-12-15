@@ -894,7 +894,7 @@ pub struct FileResult {
 #[derive(clap::Args, Serialize, Deserialize, JsonSchema)]
 pub struct MachineAddParams {
     /// How ssh reaches it: `vps`, `can@10.0.0.7`, `can@10.0.0.7:2222`, a Host from ~/.ssh/config.
-    #[arg(required_unless_present = "via", conflicts_with = "via")]
+    #[arg(required_unless_present_any = ["via", "tailscale"], conflicts_with_all = ["via", "tailscale"])]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<String>,
     /// Reach it with this command instead of ssh: it is given a shell line to
@@ -907,6 +907,23 @@ pub struct MachineAddParams {
     #[arg(long, value_name = "COMMAND")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub via: Option<String>,
+    /// Reach it over Tailscale instead of ssh: the peer's MagicDNS name or
+    /// tailnet IP, where its hc has `hc tailscale enable` on. This core
+    /// dials TCP there (on a phone, through the Tailscale app VPN); the
+    /// peer checks this device's tailnet identity against its allowlist.
+    #[arg(long, value_name = "HOST", conflicts_with = "via")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tailscale: Option<String>,
+    /// The peer's tailscale listener port (default 7420).
+    #[arg(long, requires = "tailscale")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+    /// One-time pairing code from `hc tailscale pair` there. Design-only:
+    /// pairing is not implemented yet, and this is refused plainly rather
+    /// than silently ignored. No password auth exists.
+    #[arg(long, value_name = "CODE", requires = "tailscale")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pair: Option<String>,
     /// Hide from interactive pickers and client sidebars (e.g. short-lived
     /// sandboxes). hc treats it like any other machine; remove it with
     /// `hc machine rm`.

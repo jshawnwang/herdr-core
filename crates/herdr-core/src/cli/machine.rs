@@ -44,7 +44,11 @@ fn at_terminal() -> bool {
 
 /// How a listed machine is reached.
 fn reach_of(m: &Value) -> crate::machines::Reach<'_> {
-    crate::machines::Reach { target: m["target"].as_str().unwrap_or_default(), via: m["via"] == true }
+    crate::machines::Reach {
+        target: m["target"].as_str().unwrap_or_default(),
+        via: m["via"] == true,
+        port: (m["route"] == "tailscale").then(|| m["port"].as_u64().unwrap_or(7420) as u16),
+    }
 }
 
 pub(super) fn machine(
@@ -55,14 +59,26 @@ pub(super) fn machine(
     let s = |v: &Value| v.as_str().unwrap_or_default().to_string();
     Ok(match action {
         MachineCmd::Add(p) => {
-            let target =
-                p.via.clone().or_else(|| p.target.clone().map(crate::machines::ssh_target)).unwrap_or_default();
-            let reach = crate::machines::Reach { target: &target, via: p.via.is_some() };
-            if at_terminal() {
+            let target = p
+                .via
+                .clone()
+                .or_else(|| p.tailscale.clone())
+                .or_else(|| p.target.clone().map(crate::machines::ssh_target))
+                .unwrap_or_default();
+            let reach = crate::machines::Reach {
+                target: &target,
+                via: p.via.is_some(),
+                port: p.tailscale.as_ref().map(|_| p.port.unwrap_or(7420)),
+            };
+            if at_terminal() && p.tailscale.is_none() {
                 crate::machines::login(paths, reach)?;
             }
             let m = match call("machine.add", to(&p)) {
-                Err(e) if (p.install || at_terminal()) && matches!(e.kind.as_str(), "hc_missing" | "incompatible") => {
+                Err(e)
+                    if p.tailscale.is_none()
+                        && (p.install || at_terminal())
+                        && matches!(e.kind.as_str(), "hc_missing" | "incompatible") =>
+                {
                     let what = if e.kind == "hc_missing" { "has no hc" } else { "has an hc too old to talk to" };
                     if !p.install {
                         eprint!("{target} {what}. Copy this hc ({}) there? [Y/n] ", env!("CARGO_PKG_VERSION"));
@@ -78,7 +94,17 @@ pub(super) fn machine(
                 }
                 other => other?,
             };
-            let mut human = format!("added {}: {} answers, hc {}", s(&m["name"]), s(&m["target"]), s(&m["version"]));
+            let mut human = if m["route"] == "tailscale" {
+                format!(
+                    "added {}: {}:{} answers over tailscale, hc {}",
+                    s(&m["name"]),
+                    s(&m["target"]),
+                    m["port"].as_u64().unwrap_or(7420),
+                    s(&m["version"])
+                )
+            } else {
+                format!("added {}: {} answers, hc {}", s(&m["name"]), s(&m["target"]), s(&m["version"]))
+            };
             if m["keeps_running_after_logout"] == false {
                 human.push_str(&format!(
                     "\nwarning: programs on {} stop when your last login there ends. To fix it, run this on {} once: sudo loginctl enable-linger -- {}",
@@ -114,10 +140,15 @@ pub(super) fn machine(
                             s(&m["name"])
                         )
                     } else {
+                        let route = m["route"].as_str().unwrap_or(if m["via"] == true { "via" } else { "ssh" });
+                        let dest = if route == "tailscale" {
+                            format!("{}:{}", s(&m["target"]), m["port"].as_u64().unwrap_or(7420))
+                        } else {
+                            s(&m["target"])
+                        };
                         format!(
-                            "{:<16} {state}{logout}  \x1b[2m{}{session} \u{b7} hc {}\x1b[22m",
+                            "{:<16} {state}{logout}  \x1b[2mroute={route} {dest}{session} \u{b7} hc {}\x1b[22m",
                             s(&m["name"]),
-                            s(&m["target"]),
                             s(&m["version"])
                         )
                     };
@@ -138,13 +169,6 @@ pub(super) fn machine(
             Out { json: r, human }
         }
         MachineCmd::Login(p) => {
-            if !at_terminal() {
-                return Err(RpcError::new(
-                    "usage",
-                    "logging in needs a terminal",
-                    "a person types the password or code",
-                ));
-            }
             let r = call("machine.list", json!({}))?;
             let found = r["machines"].as_array().into_iter().flatten().find(|m| m["name"] == p.machine.as_str());
             let Some(m) = found else {
@@ -154,10 +178,19 @@ pub(super) fn machine(
                     "see `hc machine ls`",
                 ));
             };
-            if m["network"] == true {
+            if m["network"] == true || m["route"] == "tailscale" {
+                // No login to type: reconnect and report the plain state
+                // (denied/unavailable from the peer shows here).
                 let m = call("machine.connect", to(&p))?;
                 let human = format!("{}: {}", p.machine, line_state(&m));
                 return Ok(Out { json: m, human });
+            }
+            if !at_terminal() {
+                return Err(RpcError::new(
+                    "usage",
+                    "logging in needs a terminal",
+                    "a person types the password or code",
+                ));
             }
             crate::machines::login(paths, reach_of(m))?;
             let m = call("machine.connect", to(&p))?;
@@ -175,7 +208,7 @@ pub(super) fn machine(
                     "see `hc machine ls`",
                 ));
             };
-            if m["network"] == true {
+            if m["network"] == true || m["route"] == "tailscale" {
                 return Err(RpcError::new("denied", "update this machine from a terminal there", "hc update"));
             }
             let version = crate::machines::install(paths, reach_of(&m), m["session"].as_str())?;
@@ -241,6 +274,10 @@ mod tests {
             }
             let listed = machine(&paths, MachineCmd::Ls, |_, _| Ok(json!({"machines":[remote]}))).unwrap();
             assert_eq!(listed.human.contains("stops at logout"), state == false);
+            assert!(listed.human.contains("route=ssh"), "{}", listed.human);
         }
+        let ts = json!({"name":"box","target":"box.ts.net","route":"tailscale","port":7420,"version":"1","state":"connected"});
+        let listed = machine(&paths, MachineCmd::Ls, |_, _| Ok(json!({"machines":[ts]}))).unwrap();
+        assert!(listed.human.contains("route=tailscale box.ts.net:7420"), "{}", listed.human);
     }
 }
