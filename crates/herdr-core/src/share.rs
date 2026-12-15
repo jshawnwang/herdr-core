@@ -419,14 +419,68 @@ impl Shares {
     }
 }
 
+/// Terminal record fields a guest may see. The full record carries argv,
+/// cwd, labels, parent and foreground process details; a share guest gets
+/// what an observer needs and no more.
+const GUEST_FIELDS: &[&str] = &[
+    "address",
+    "name",
+    "state",
+    "cols",
+    "rows",
+    "title",
+    "status",
+    "status_ms",
+    "created_ms",
+    "finished_ms",
+    "exit_code",
+    "signal",
+    "reason",
+    "turn",
+];
+
+/// Strips a terminal record (as JSON) down to the guest field set.
+pub fn scrub_record(record: &mut serde_json::Value) {
+    if let Some(fields) = record.as_object_mut() {
+        fields.retain(|k, _| GUEST_FIELDS.contains(&k.as_str()));
+    }
+}
+
+/// The same scrubbing for a terminal record itself (get/attach results):
+/// argv, cwd, labels, parent, pid, template and bookkeeping never reach a
+/// share guest.
+pub fn scrub_terminal(t: &mut Terminal) {
+    t.labels.clear();
+    t.argv.clear();
+    t.cwd.clear();
+    t.keep = false;
+    t.last_cwd = None;
+    t.restart_env.clear();
+    t.pid = None;
+    t.identity.clear();
+    t.records.clear();
+    t.parent = None;
+    t.notify = false;
+    t.die_with_parent = false;
+    t.rm = false;
+    t.scope = None;
+    t.seen_ms = None;
+    t.template = None;
+    t.first_message = None;
+    t.holder = None;
+    t.submit = None;
+    t.stop = None;
+    t.foreground = None;
+    t.afar.clear();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
 
     fn terminal(id: u32, created_ms: u64, live: bool) -> Terminal {
-        let mut reg = crate::terminals::Registry::default();
-        reg.next_id = id;
+        let mut reg = crate::terminals::Registry { next_id: id, ..Default::default() };
         let made = reg
             .create(
                 crate::terminals::NewTerminal { argv: vec!["true".into()], cwd: "/".into(), ..Default::default() },
@@ -630,59 +684,4 @@ mod tests {
         assert_eq!(ended.iter().map(|(s, _)| &s.id).collect::<Vec<_>>(), vec![&short.id]);
         assert_eq!(ended[0].1, "share expired");
     }
-}
-
-/// Terminal record fields a guest may see. The full record carries argv,
-/// cwd, labels, parent and foreground process details; a share guest gets
-/// what an observer needs and no more.
-const GUEST_FIELDS: &[&str] = &[
-    "address",
-    "name",
-    "state",
-    "cols",
-    "rows",
-    "title",
-    "status",
-    "status_ms",
-    "created_ms",
-    "finished_ms",
-    "exit_code",
-    "signal",
-    "reason",
-    "turn",
-];
-
-/// Strips a terminal record (as JSON) down to the guest field set.
-pub fn scrub_record(record: &mut serde_json::Value) {
-    if let Some(fields) = record.as_object_mut() {
-        fields.retain(|k, _| GUEST_FIELDS.contains(&k.as_str()));
-    }
-}
-
-/// The same scrubbing for a terminal record itself (get/attach results):
-/// argv, cwd, labels, parent, pid, template and bookkeeping never reach a
-/// share guest.
-pub fn scrub_terminal(t: &mut Terminal) {
-    t.labels.clear();
-    t.argv.clear();
-    t.cwd.clear();
-    t.keep = false;
-    t.last_cwd = None;
-    t.restart_env.clear();
-    t.pid = None;
-    t.identity.clear();
-    t.records.clear();
-    t.parent = None;
-    t.notify = false;
-    t.die_with_parent = false;
-    t.rm = false;
-    t.scope = None;
-    t.seen_ms = None;
-    t.template = None;
-    t.first_message = None;
-    t.holder = None;
-    t.submit = None;
-    t.stop = None;
-    t.foreground = None;
-    t.afar.clear();
 }

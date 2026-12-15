@@ -587,7 +587,7 @@ async fn terminal_attach(core: Ctx<'_>, p: AttachParams) -> Result<AttachResult,
     Ok(AttachResult {
         channel,
         terminal: Public(shared),
-        resize_notifications: (p.observe || guest) && (guest || p.resize_notifications) && (guest || !p.size_control),
+        resize_notifications: guest || (p.observe && p.resize_notifications && !p.size_control),
         size_control: !guest && p.size_control,
         automatic_input: !guest,
         share: core.principal.grant().map(|grant| grant_info(core, grant)),

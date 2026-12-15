@@ -521,6 +521,7 @@ pub(crate) async fn serve_network_peer(
     framed_connection(core, Some(peer), None, params, Endpoint::Main, None, read, tx).await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn framed_connection(
     core: Arc<Core>,
     network: Option<&crate::network::Peer>,
@@ -883,6 +884,7 @@ async fn finish_handled(core: &Core, conn: &Conn, handled: Handled, peer_ended: 
     handled.after(core);
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle(
     core: &Arc<Core>,
     conn: Option<&Arc<Conn>>,
