@@ -37,6 +37,8 @@ pub struct Config {
     pub machine_timeout: Option<f64>,
     /// Hosted Herdr Cloud control plane URL (default https://cloud.herdr.dev).
     pub cloud_url: Option<String>,
+    /// Opt-in Tailscale listener (peer side); see docs/tailscale.md.
+    pub tailscale: Option<crate::tailscale::TailscaleConfig>,
 }
 
 fn seconds<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Duration>, D::Error> {

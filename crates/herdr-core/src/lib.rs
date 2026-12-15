@@ -1,3 +1,4 @@
+pub mod access;
 pub mod addr;
 pub mod api;
 pub mod attach;
@@ -32,6 +33,7 @@ pub mod server;
 pub mod status;
 pub mod stitch;
 pub mod sweep;
+pub mod tailscale;
 pub mod templates;
 pub mod terminals;
 pub mod viewers;

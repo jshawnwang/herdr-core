@@ -58,6 +58,10 @@ pub struct Call<'a> {
     pub conn: Option<&'a Arc<crate::wire::Conn>>,
     /// The authenticated network peer for this connection, if it came over a network line.
     pub(crate) peer: Option<&'a crate::network::Peer>,
+    /// The authenticated Tailscale caller, if this came over the tailscale line.
+    /// Read by dispatch authorization/audit in server::handle; handlers may use it later.
+    #[allow(dead_code)]
+    pub(crate) tailscale: Option<&'a crate::tailscale::Caller>,
     /// Where a plain connection receives its subscription.
     pub plain: Option<&'a std::sync::Mutex<Option<PlainSub>>>,
     /// Whether this caller is allowed to call `terminal.wait` (and therefore
