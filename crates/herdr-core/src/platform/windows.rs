@@ -420,8 +420,63 @@ impl Listener {
     }
 }
 
-pub type AsyncRead = tokio::io::ReadHalf<tokio::net::windows::named_pipe::NamedPipeServer>;
-pub type AsyncWrite = tokio::io::WriteHalf<tokio::net::windows::named_pipe::NamedPipeServer>;
+pub enum AsyncRead {
+    Pipe(tokio::io::ReadHalf<tokio::net::windows::named_pipe::NamedPipeServer>),
+    Tcp(tokio::net::tcp::OwnedReadHalf),
+}
+pub enum AsyncWrite {
+    Pipe(tokio::io::WriteHalf<tokio::net::windows::named_pipe::NamedPipeServer>),
+    Tcp(tokio::net::tcp::OwnedWriteHalf),
+}
+impl tokio::io::AsyncRead for AsyncRead {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Pipe(s) => std::pin::Pin::new(s).poll_read(cx, buf),
+            Self::Tcp(s) => std::pin::Pin::new(s).poll_read(cx, buf),
+        }
+    }
+}
+impl tokio::io::AsyncWrite for AsyncWrite {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<io::Result<usize>> {
+        match self.get_mut() {
+            Self::Pipe(s) => std::pin::Pin::new(s).poll_write(cx, buf),
+            Self::Tcp(s) => std::pin::Pin::new(s).poll_write(cx, buf),
+        }
+    }
+    fn poll_flush(self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Pipe(s) => std::pin::Pin::new(s).poll_flush(cx),
+            Self::Tcp(s) => std::pin::Pin::new(s).poll_flush(cx),
+        }
+    }
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Pipe(s) => std::pin::Pin::new(s).poll_shutdown(cx),
+            Self::Tcp(s) => std::pin::Pin::new(s).poll_shutdown(cx),
+        }
+    }
+}
+
+/// Windows tailscaled LocalAPI is a named pipe: not implemented yet,
+/// plain unavailable (the listener denies, fail closed).
+pub fn tailscale_whois(_socket: &std::path::Path, _peer: std::net::SocketAddr) -> Result<String, String> {
+    Err("whois: Windows named-pipe LocalAPI not implemented".into())
+}
+pub fn tailscale_split(stream: tokio::net::TcpStream) -> (AsyncRead, AsyncWrite) {
+    let (r, w) = stream.into_split();
+    (AsyncRead::Tcp(r), AsyncWrite::Tcp(w))
+}
 
 // Duplex named pipes cannot half-close: read EOF means the client disconnected.
 pub async fn reply_closed(_read: &AsyncRead) {}
@@ -452,7 +507,8 @@ impl AsyncListener {
     pub async fn accept(&mut self) -> io::Result<(AsyncRead, AsyncWrite)> {
         self.next.connect().await?;
         let connected = std::mem::replace(&mut self.next, Self::create(&self.name, false)?);
-        Ok(tokio::io::split(connected))
+        let (r, w) = tokio::io::split(connected);
+        Ok((AsyncRead::Pipe(r), AsyncWrite::Pipe(w)))
     }
 }
 
