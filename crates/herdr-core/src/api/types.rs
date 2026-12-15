@@ -183,6 +183,10 @@ pub struct HelloParams {
     /// Features supported by a core dialing in, including relaying size notifications.
     #[serde(default)]
     pub features: Vec<String>,
+    /// On a share endpoint only: the share's capability token. The main
+    /// endpoint refuses it; a share is its own endpoint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub share_token: Option<String>,
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -201,6 +205,10 @@ pub struct HelloResult {
     pub keeps_running_after_logout: Option<bool>,
     /// Account for the administrator's loginctl enable-linger command.
     pub logout_linger_user: Option<String>,
+    /// On a share endpoint, after token auth: the grant this connection
+    /// holds. Absent on the main endpoint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub share: Option<ShareGrantInfo>,
 }
 
 #[derive(Serialize, JsonSchema, Clone)]
@@ -526,6 +534,9 @@ pub struct AttachResult {
     pub automatic_input: bool,
     /// The entire attach path supports ordered SIZE_CONTROL (kind 7).
     pub size_control: bool,
+    /// On a share endpoint: the grant, with expiry for the guest banner.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub share: Option<ShareGrantInfo>,
 }
 
 #[derive(clap::Args, Serialize, Deserialize, JsonSchema, Default)]
@@ -566,6 +577,9 @@ pub struct PlainSub {
     pub rx: tokio::sync::mpsc::Receiver<String>,
     pub behind: Arc<std::sync::atomic::AtomicBool>,
     pub filter: crate::events::Filter,
+    /// The share this plain guest joined, if any.
+    pub share_id: Option<String>,
+    pub token_id: Option<String>,
 }
 
 #[derive(clap::Args, Serialize, Deserialize, JsonSchema)]
@@ -978,4 +992,130 @@ pub struct RunResult {
 #[derive(Serialize, JsonSchema)]
 pub struct TemplatesResult {
     pub templates: Vec<crate::templates::TemplateInfo>,
+}
+
+/// Create a scoped share: a new observe-only endpoint for one terminal.
+/// Local only; the guest joins the endpoint with the returned token.
+#[derive(Deserialize, JsonSchema)]
+pub struct ShareCreateParams {
+    /// "one" (the only scope in v1; "all" is refused, not widened).
+    /// Optional, defaults to "one".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+    /// The terminal to share.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal: Option<String>,
+    /// "view" (default) or "pointer" (presence, a later slice; stored and
+    /// enforced now).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    /// Seconds until the share expires (default 3600, at most 604800).
+    /// Zero is "until stopped": no expiry, only as an explicit host choice.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl_seconds: Option<u64>,
+    /// Label for the guest token (default "guest"), named in audit.
+    /// One token is issued at create; issuing more per-guest tokens is a
+    /// later slice (the store is already per-guest).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
+/// One guest token as the host sees it. Never carries the token or its hash.
+#[derive(Serialize, JsonSchema, Clone)]
+pub struct ShareGuestInfo {
+    pub id: String,
+    pub label: String,
+    /// "view" or "pointer"; never above the share's mode.
+    pub mode: String,
+    /// Its own expiry; null means it dies with the share.
+    pub expires_ms: Option<u64>,
+    pub remaining_ms: Option<u64>,
+    pub joins: u64,
+}
+
+/// A share as the host sees it. Never carries the token.
+#[derive(Serialize, JsonSchema, Clone)]
+pub struct ShareInfo {
+    pub id: String,
+    /// "one" (the only scope in v1).
+    pub scope: String,
+    /// The shared terminal's address.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub terminal: Option<String>,
+    /// "view" or "pointer".
+    pub mode: String,
+    /// The share endpoint a guest connects to (a local socket path or pipe
+    /// name). The endpoint is not the secret; the token is.
+    pub endpoint: String,
+    pub created_ms: u64,
+    /// When it expires; null means the host explicitly chose "until
+    /// stopped" (no expiry).
+    pub expires_ms: Option<u64>,
+    /// Milliseconds left before expiry, for countdowns; null when the
+    /// share runs until stopped.
+    pub remaining_ms: Option<u64>,
+    /// Guests that have joined with a token.
+    pub joins: u64,
+    /// Live guest tokens under this share (metadata only).
+    pub guests: Vec<ShareGuestInfo>,
+}
+
+#[derive(Serialize, JsonSchema)]
+pub struct ShareCreateResult {
+    pub share: ShareInfo,
+    /// The guest token's id.
+    pub token_id: String,
+    pub label: String,
+    /// The capability token, shown once. Core keeps only its hash.
+    pub token: String,
+}
+
+#[derive(Serialize, JsonSchema)]
+pub struct ShareListResult {
+    pub shares: Vec<ShareInfo>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct ShareRevokeParams {
+    /// The share id, or an unambiguous prefix of it.
+    pub id: String,
+}
+
+#[derive(Serialize, JsonSchema)]
+pub struct ShareRevokeResult {
+    pub revoked: ShareInfo,
+}
+
+/// What a guest's hello on a share endpoint reports about its grant.
+#[derive(Serialize, JsonSchema, Clone)]
+pub struct ShareGrantInfo {
+    pub id: String,
+    /// The guest token this connection authenticated with.
+    pub token_id: String,
+    pub label: String,
+    /// "one" (the only scope in v1).
+    pub scope: String,
+    /// The shared terminal's address.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub terminal: Option<String>,
+    /// "view" or "pointer".
+    pub mode: String,
+    /// When the share expires; null means until stopped.
+    pub expires_ms: Option<u64>,
+    /// Milliseconds left before expiry; null when until stopped.
+    pub remaining_ms: Option<u64>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct ShareExtendParams {
+    /// The share id, or an unambiguous prefix of it.
+    pub id: String,
+    /// Seconds to add to the expiry. Only a live share can be extended;
+    /// an expired share is dead forever.
+    pub by_seconds: u64,
+}
+
+#[derive(Serialize, JsonSchema)]
+pub struct ShareExtendResult {
+    pub share: ShareInfo,
 }

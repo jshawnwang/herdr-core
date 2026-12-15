@@ -1,82 +1,285 @@
-//! Common access seam shared by Tailscale peer access and (later)
-//! scoped sharing: primitives, not policies. Listener/WhoIs/allowlist
-//! and pairing policy stay in `tailscale`; share policy stays out.
-//! Most-restrictive-wins: a principal only gets what its variant
-//! allows, and reserved variants allow nothing until implemented.
+//! Access primitives shared by every front door that can reach core
+//! dispatch: who a connection is (`Principal`), what a scoped grant covers
+//! (`Scope`, `Mode`, `Grant`), the one default-deny `authorize` seam, and
+//! the secret primitives underneath the capability types.
+//!
+//! Policies stay with their features: sharing owns its endpoint facade,
+//! scope filtering and CLI; the tailnet route owns its listener, WhoIs
+//! and allowlist. (The tailnet slice landed first and created this seam;
+//! sharing extends it — no parallel `authorize()`.) This module is the common seam both extend — there is
+//! no parallel `authorize()` per feature. Most-restrictive wins: a scoped
+//! principal never gains a method or terminal its grant does not cover.
+//!
+//! Secret primitives are shared, parameters are not. `ShareToken` carries
+//! at least 256 bits, so a fast hash at rest is fine. `PairingCode` (reserved for
+//! the tailnet pairing bootstrap) is a low-entropy human code: it needs
+//! minutes-scale expiry, single use, strict rate-limit/lockout and an
+//! in-memory verifier, never a persisted fast hash of a small space. The
+//! two are incompatible newtypes with distinct stores, so a secret from
+//! one front door can never be presented at the other. Audit events name
+//! the guest/endpoint/identity, never the secret.
 
+use crate::rpc::RpcError;
 use crate::tailscale::Identity;
+use crate::terminals::Terminal;
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::{Mutex, OnceLock};
 
-/// Who is calling. `Local` is the same-account socket (today's trust).
-/// `ShareGuest`/`MachinePeer` are reserved for the sharing slice
-/// (single-pane grant over Tailscale = Slice C on A/B): not
-/// implemented, authorize denies them everything.
-#[derive(Debug, Clone)]
+/// The whole guest surface. Everything else is denied, including share
+/// management, machines, files, exec and every terminal mutation.
+pub const GUEST_METHODS: &[&str] =
+    &["hello", "terminal.list", "terminal.get", "terminal.read", "terminal.attach", "events.subscribe"];
+
+/// History a guest may ask for in one read or attach, however much it asks.
+pub const HISTORY_CAP: usize = 200;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    View,
+    /// Presence (cursor/ping) is a later slice; the mode is stored and
+    /// enforced now, so a view guest can never send presence.
+    Pointer,
+}
+
+impl Mode {
+    pub fn parse(s: &str) -> Result<Mode, RpcError> {
+        match s {
+            "view" => Ok(Mode::View),
+            "pointer" => Ok(Mode::Pointer),
+            other => Err(RpcError::invalid_params(format!("mode must be view or pointer, not {other:?}"))),
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Mode::View => "view",
+            Mode::Pointer => "pointer",
+        }
+    }
+}
+
+/// What a grant covers. Scope-one binds to the terminal's identity (its id
+/// and creation time), not just its address: terminal ids are never reused
+/// on a core, and if that terminal exits the share ends instead of silently
+/// retargeting whatever later holds its name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Scope {
+    One { terminal: u32, address: String, created_ms: u64 },
+    // Later: All — every session terminal, as a wider scope on this same
+    // principal. Deliberately not implemented in v1 (single pane only).
+}
+
+impl Scope {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Scope::One { .. } => "one",
+        }
+    }
+
+    pub fn terminal_address(&self) -> Option<&str> {
+        match self {
+            Scope::One { address, .. } => Some(address),
+        }
+    }
+
+    /// Whether this terminal may be listed, read or attached by the guest.
+    /// Live terminals only: a finished shared terminal ends the share, and
+    /// finished history is not part of a share.
+    pub fn includes(&self, t: &Terminal) -> bool {
+        if !t.is_live() {
+            return false;
+        }
+        match self {
+            Scope::One { terminal, created_ms, .. } => t.id() == *terminal && t.created_ms == *created_ms,
+        }
+    }
+
+    /// Whether a list/events record (a terminal as JSON) is in scope.
+    pub fn includes_record(&self, record: &serde_json::Value) -> bool {
+        if record["state"] != "live" {
+            return false;
+        }
+        match self {
+            Scope::One { address, created_ms, .. } => {
+                record["address"] == address.as_str() && record["created_ms"].as_u64() == Some(*created_ms)
+            }
+        }
+    }
+
+    /// Whether an event about `record` may reach the guest. Lifecycle kinds
+    /// are included so the guest learns the shared terminal ended or came
+    /// back; labels, turns, docs and machine events never are.
+    pub fn includes_event(&self, kind: &str, record: &serde_json::Value) -> bool {
+        if !matches!(kind, "created" | "finished" | "lost" | "restarted" | "status" | "title" | "size") {
+            return false;
+        }
+        match self {
+            Scope::One { address, created_ms, .. } => {
+                record["address"] == address.as_str() && record["created_ms"].as_u64() == Some(*created_ms)
+            }
+        }
+    }
+}
+
+/// The grant a scoped principal carries, whichever front door issued it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Grant {
+    pub share_id: String,
+    /// The per-guest token that authenticated this connection. A token is
+    /// always mandatory; a machine-peer identity, when bound later, is an
+    /// additional check, never a substitute for the token.
+    pub token_id: String,
+    pub label: String,
+    pub scope: Scope,
+    pub mode: Mode,
+    /// Wall-clock expiry for display; `None` is an explicit host choice of
+    /// "until stopped", never a default. Enforcement uses the share's
+    /// monotonic deadline, not this clock.
+    pub expires_ms: Option<u64>,
+    /// Tailnet WhoIs identity, when a later route binds one. Additional
+    /// binding only: the token stays mandatory.
+    pub whois: Option<String>,
+}
+
+/// Who a connection is, for authorization. `Local` is the main endpoint's
+/// full access; scoped principals share the one allowlist below.
+/// Most-restrictive-wins: a principal only gets what its variant allows,
+/// and reserved variants allow nothing until implemented.
+#[derive(Clone, Debug)]
 pub enum Principal {
     Local,
+    /// A machine calling back to the parent terminal that started its work.
+    /// Already gated to that parent and to send/get/read/wait before
+    /// dispatch; named so it is never mistaken for local full access.
+    Callback,
+    /// An allowlisted tailnet peer: full access to THIS core minus
+    /// admin/lifecycle and minus routing onwards. Grants later.
     TailscalePeer {
         peer: SocketAddr,
         identity: Identity,
         via: String,
     },
-    #[allow(dead_code)]
+    /// A share guest: mandatory token authenticated, grant bound to
+    /// {endpoint, scope, mode, expiry}; observe-only allowlist.
     ShareGuest {
-        scope: ShareScope,
-        mode: ShareMode,
-        expiry: Option<u64>,
-        token_id: String,
-        whois: Option<Identity>,
+        grant: Grant,
     },
+    /// Reserved: a known machine peer granted a scope/mode/ttl, enforced
+    /// by this same allowlist. Not constructed yet; denied everything.
     #[allow(dead_code)]
     MachinePeer {
         name: String,
     },
 }
 
-#[derive(Debug, Clone, PartialEq)]
-#[allow(dead_code)]
-pub enum ShareScope {
-    OnePane(String),
-    AllPanes,
-}
+impl Principal {
+    pub fn grant(&self) -> Option<&Grant> {
+        match self {
+            Principal::ShareGuest { grant } => Some(grant),
+            _ => None,
+        }
+    }
 
-#[derive(Debug, Clone, PartialEq)]
-#[allow(dead_code)]
-pub enum ShareMode {
-    View,
-    Pointer,
-    Control,
-}
+    pub fn is_guest(&self) -> bool {
+        self.grant().is_some()
+    }
 
-/// Pairing codes and share tokens are distinct secrets with distinct
-/// stores/params; never interchangeable. Both design-only here:
-/// generation/hash-only storage/constant-time compare/expiry/
-/// single-use/rate-limit land with the slice that implements each.
-/// Debug is redacted: audit logs must never contain a secret.
-#[allow(dead_code)]
-pub struct PairingCode(String);
-#[allow(dead_code)]
-pub struct ShareToken(String);
-impl std::fmt::Debug for PairingCode {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("PairingCode(<redacted>)")
+    /// Default-deny method allowlist for scoped principals.
+    pub fn authorize_method(&self, method: &str) -> Result<(), RpcError> {
+        authorize(self, method, &Value::Null, false).map_err(|_| denied(method))
+    }
+
+    /// Whether this principal may see/read/attach `terminal`.
+    pub fn authorize_terminal(&self, terminal: &Terminal) -> Result<(), RpcError> {
+        match self.grant() {
+            None => Ok(()),
+            Some(grant) if grant.scope.includes(terminal) => Ok(()),
+            Some(_) => Err(RpcError::new(
+                "denied",
+                "that terminal is not part of this share",
+                "terminal.list shows what this share covers",
+            )),
+        }
     }
 }
+
+pub fn denied(method: &str) -> RpcError {
+    RpcError::new("denied", format!("{method} is not available on a share endpoint"), "this share is observe-only")
+}
+
+/// Hash of a presented secret, for hash-only storage. Only suitable for
+/// high-entropy secrets (`ShareToken`); see the module note on
+/// `PairingCode`.
+pub fn hash_secret(secret: &str) -> [u8; 32] {
+    Sha256::digest(secret.as_bytes()).into()
+}
+
+/// Constant-time equality for secret hashes.
+pub fn secret_eq(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+/// A guest capability token: 256-bit, base64url, prefixed so a leaked
+/// string is recognisable. Shown once at issue; core stores only its hash.
+/// Bound by the share store to {endpoint, scope, mode, expiry} — the type
+/// alone grants nothing outside that binding.
+pub struct ShareToken(String);
+
 impl std::fmt::Debug for ShareToken {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("ShareToken(<redacted>)")
     }
 }
 
-/// Per-method authorization, per-pane capable via `params`.
-/// v1 TailscalePeer: full access to THIS core minus admin/lifecycle
-/// and minus routing onwards (transitive reach). Roles/grants later.
+impl ShareToken {
+    pub fn generate() -> ShareToken {
+        use base64::Engine;
+        let hex = format!("{}{}", crate::platform::random_hex(), crate::platform::random_hex());
+        let bytes: Vec<u8> =
+            (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap()).collect();
+        ShareToken(format!("hcs_{}", base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    pub fn hash(&self) -> [u8; 32] {
+        hash_secret(&self.0)
+    }
+}
+
+/// Reserved: the tailnet pairing bootstrap code. A short human code that
+/// proves "add this peer identity", then dies. It is not a `ShareToken`,
+/// cannot grant share scope, and a share token cannot add anyone to an
+/// allowlist. No constructor yet: the pairing slice defines its store
+/// (in-memory verifier, single use, lockout) when it lands.
+pub struct PairingCode(#[allow(dead_code)] String);
+
+impl std::fmt::Debug for PairingCode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PairingCode(<redacted>)")
+    }
+}
+
+/// Per-method authorization, per-pane capable via `params` (the share
+/// scope check itself is on the resolved terminal identity).
+/// TailscalePeer: full access to THIS core minus admin/lifecycle/share
+/// management and minus routing onwards (transitive reach).
+/// ShareGuest: the guest allowlist only, never routed.
 pub fn authorize(principal: &Principal, method: &str, _params: &Value, routed: bool) -> Result<(), String> {
     match principal {
         Principal::Local => Ok(()),
+        Principal::Callback => {
+            if matches!(method, "terminal.send" | "terminal.get" | "terminal.read" | "terminal.wait") {
+                Ok(())
+            } else {
+                Err(format!("{method} is unavailable to a machine callback"))
+            }
+        }
         Principal::TailscalePeer { .. } => {
             if routed {
                 return Err("a tailscale line can only reach this core".into());
@@ -84,22 +287,30 @@ pub fn authorize(principal: &Principal, method: &str, _params: &Value, routed: b
             let denied = method == "server.stop"
                 || method == "server.restart"
                 || method.starts_with("network.")
+                || method.starts_with("share.")
                 || (method.starts_with("machine.") && method != "machine.exec" && method != "machine.list");
             if denied {
                 return Err(format!("{method} is unavailable over a tailscale line"));
             }
             Ok(())
         }
-        Principal::ShareGuest { .. } | Principal::MachinePeer { .. } => {
-            Err(format!("{method} is unavailable: this principal is not implemented yet"))
+        Principal::ShareGuest { .. } => {
+            if routed {
+                return Err("a share guest can only reach the shared terminal".into());
+            }
+            if GUEST_METHODS.contains(&method) {
+                Ok(())
+            } else {
+                Err(format!("{method} is not available on a share endpoint"))
+            }
         }
+        Principal::MachinePeer { .. } => Err(format!("{method} is unavailable: this principal is not implemented yet")),
     }
 }
 
 /// Live-connection cut registry, keyed by identity + grant, for
-/// later expiry/revoke. Slice A checks it at dispatch; nothing cuts
-/// yet (allowlist edits apply at core restart, no hot reload), so
-/// removal today = restart, stated plainly in docs.
+/// expiry/revoke. Dispatch checks it; share guests are cut through the
+/// share endpoint's connection registry in `server`.
 #[derive(Default)]
 pub struct CutRegistry {
     cut: Mutex<HashMap<String, ()>>,
@@ -138,18 +349,28 @@ mod tests {
             assert!(authorize(&peer, ok, &json!({}), false).is_ok(), "{ok}");
             assert!(authorize(&Principal::Local, ok, &json!({}), false).is_ok(), "{ok}");
         }
-        for no in ["server.stop", "server.restart", "network.reload", "machine.add", "machine.rm"] {
+        for no in ["server.stop", "server.restart", "network.reload", "machine.add", "machine.rm", "share.create"] {
             assert!(authorize(&peer, no, &json!({}), false).is_err(), "{no}");
         }
         assert!(authorize(&peer, "terminal.list", &json!({}), true).is_err(), "routed denied");
         let guest = Principal::ShareGuest {
-            scope: ShareScope::OnePane("t1".into()),
-            mode: ShareMode::View,
-            expiry: None,
-            token_id: "reserved".into(),
-            whois: None,
+            grant: Grant {
+                share_id: "s1".into(),
+                token_id: "t1".into(),
+                label: "alice".into(),
+                scope: Scope::One { terminal: 1, address: "t1".into(), created_ms: 100 },
+                mode: Mode::View,
+                expires_ms: None,
+                whois: None,
+            },
         };
-        assert!(authorize(&guest, "terminal.list", &json!({}), false).is_err(), "reserved denies all");
+        for ok in GUEST_METHODS {
+            assert!(authorize(&guest, ok, &json!({}), false).is_ok(), "{ok}");
+        }
+        for no in ["terminal.send", "terminal.run", "share.create", "machine.exec", "server.stop"] {
+            assert!(authorize(&guest, no, &json!({}), false).is_err(), "{no}");
+        }
+        assert!(authorize(&guest, "terminal.list", &json!({}), true).is_err(), "guest never routed");
     }
 
     #[test]

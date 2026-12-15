@@ -30,6 +30,7 @@ mod resume;
 pub mod rpc;
 pub mod runtime;
 pub mod server;
+pub mod share;
 pub mod status;
 pub mod stitch;
 pub mod sweep;

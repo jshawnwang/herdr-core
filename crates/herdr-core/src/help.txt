@@ -30,6 +30,13 @@ Machines
   machine add|ls|login|update|rename|rm   machines over SSH, a command, or Tailscale
                               (--via 'fly ssh console -a x --pty=false -C')
 
+Sharing
+  share create <t>            observe-only endpoint for a guest with a token
+                              (--mode view|pointer, --ttl 15m|1h|8h|until-stopped)
+  share ls                    live shares, guests and time left
+  share extend <id> [--by 1h] keep a live share going (expired is dead)
+  share revoke <id>           close the endpoint, cut its guests
+
 No terminal
   exec [--on m] <cmd>         run it, print exactly what it wrote, exit with its code
                               (-i: feed it what is piped in)

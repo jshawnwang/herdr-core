@@ -133,6 +133,9 @@ pub struct Conn {
     pub end: tokio::sync::Notify,
     /// A viewer on it may have a resize repaint waiting, so its writer must look in the state.
     pub repaints: std::sync::atomic::AtomicBool,
+    /// Who this connection is: a share guest after token auth on a share
+    /// endpoint, else none (the main endpoint's local access).
+    pub principal: std::sync::Mutex<Option<crate::share::Principal>>,
 }
 
 impl Conn {

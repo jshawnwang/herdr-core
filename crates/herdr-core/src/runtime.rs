@@ -120,6 +120,12 @@ pub struct State {
     pub mirror_bytes: HashMap<String, usize>,
     /// Puts arriving in pieces from other cores, by transfer handle.
     pub puts: HashMap<String, crate::put::Transfer>,
+    /// Live scoped shares (in memory only; a restart ends them all).
+    pub shares: crate::share::Shares,
+    /// Each share's endpoint: its socket path and accept task.
+    pub share_endpoints: HashMap<String, (PathBuf, tokio::task::AbortHandle)>,
+    /// Framed guest connections by share id, so revoke/expiry can cut them.
+    pub share_conns: Vec<(String, Arc<crate::wire::Conn>)>,
 }
 
 pub struct Link {

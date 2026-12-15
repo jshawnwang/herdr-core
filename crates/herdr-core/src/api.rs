@@ -26,6 +26,7 @@ pub const FEATURES: &[&str] = &[
     "restart_environment",
     "put_chunks",
     crate::network::FEATURE,
+    crate::share::FEATURE,
 ];
 
 pub const FINISHED_LINES: usize = 1000;
@@ -67,6 +68,9 @@ pub struct Call<'a> {
     /// Whether this caller is allowed to call `terminal.wait` (and therefore
     /// should retain `last_send` wait bookkeeping).
     pub can_wait: bool,
+    /// Who this connection is: local full access, a machine callback, or a
+    /// share guest with an observe-only grant.
+    pub principal: crate::share::Principal,
 }
 
 impl std::ops::Deref for Call<'_> {
@@ -216,6 +220,18 @@ methods! { Ctx<'_>;
     "machine.block" => machine_block, MachineBlockParams => NetworkBlockResult,
         "Block or unblock a network device locally on this core.",
         errors ["denied", "invalid_params", "unavailable", "internal"];
+    "share.create" => share_create, ShareCreateParams => ShareCreateResult,
+        "Create a scoped share: a new observe-only endpoint for one terminal, view or pointer mode, expiring after ttl_seconds. Returns the endpoint and the guest capability token once; core keeps only its hash. Local only.",
+        errors ["invalid_params", "not_found", "denied", "unavailable"];
+    "share.list" => share_list, Empty => ShareListResult,
+        "Live shares on this core: scope, mode, endpoint, expiry, joins. Never tokens. Local only.",
+        errors ["denied"];
+    "share.revoke" => share_revoke, ShareRevokeParams => ShareRevokeResult,
+        "Revoke a share by id or prefix: its endpoint closes and its guests are cut. Local only.",
+        errors ["invalid_params", "not_found", "denied"];
+    "share.extend" => share_extend, ShareExtendParams => ShareExtendResult,
+        "Extend a live share's expiry by by_seconds, before it expires. An expired share is dead forever and cannot be extended. Local only.",
+        errors ["invalid_params", "not_found", "denied"];
     "rpc.discover" => rpc_discover, Empty => serde_json::Value,
         "The whole API as an OpenRPC document: every method with its params, result and errors in JSON Schema.",
         errors [];
@@ -245,6 +261,25 @@ async fn hello(core: Ctx<'_>, p: HelloParams) -> Result<HelloResult, RpcError> {
         ));
     }
     let (keeps_running_after_logout, logout_linger_user) = crate::platform::logout_linger();
+    // A share guest hears only its own surface: the guest method allowlist,
+    // observe features, and its grant. No login-session facts.
+    if let Some(grant) = core.principal.grant() {
+        return Ok(HelloResult {
+            generation: GENERATION,
+            version: version(),
+            core: core.info.clone(),
+            framed: p.framed,
+            methods: crate::share::GUEST_METHODS.iter().map(|m| m.to_string()).collect(),
+            features: ["framed", "attach", "events", "status", "resize_notifications", crate::share::FEATURE]
+                .iter()
+                .map(|m| m.to_string())
+                .collect(),
+            login_session: None,
+            keeps_running_after_logout: None,
+            logout_linger_user: None,
+            share: Some(grant_info(core, grant)),
+        });
+    }
     Ok(HelloResult {
         generation: GENERATION,
         version: version(),
@@ -255,6 +290,7 @@ async fn hello(core: Ctx<'_>, p: HelloParams) -> Result<HelloResult, RpcError> {
         login_session: core.login_session,
         keeps_running_after_logout,
         logout_linger_user,
+        share: None,
     })
 }
 
@@ -322,6 +358,7 @@ async fn terminal_list(core: Ctx<'_>, p: ListParams) -> Result<ListResult, RpcEr
     // Asked from another machine: only ours. Two machines that added each
     // other would otherwise ask each other back until the timeout.
     let afar = from_afar(core);
+    let guest = core.principal.grant().cloned();
     let (mut terminals, mut hidden_finished, machines) = {
         let mut st = core.lock();
         core.prune(&mut st);
@@ -329,12 +366,13 @@ async fn terminal_list(core: Ctx<'_>, p: ListParams) -> Result<ListResult, RpcEr
             .reg
             .terminals
             .values()
+            .filter(|t| guest.as_ref().is_none_or(|g| g.scope.includes(t)))
             .filter(|t| p.labels.iter().all(|Label(k, v)| t.labels.get(k) == Some(v)))
             .collect();
         let hidden = if p.all { 0 } else { matching.iter().filter(|t| !t.is_live()).count() };
         let terminals: Vec<serde_json::Value> =
             matching.into_iter().filter(|t| p.all || t.is_live()).cloned().map(|t| json!(Public(t))).collect();
-        let machines = if afar || p.on.is_some() { Vec::new() } else { st.machines.clone() };
+        let machines = if afar || guest.is_some() || p.on.is_some() { Vec::new() } else { st.machines.clone() };
         (terminals, hidden, machines)
     };
     // Each machine at once, each given a moment: a slow one never holds up the list.
@@ -359,13 +397,23 @@ async fn terminal_list(core: Ctx<'_>, p: ListParams) -> Result<ListResult, RpcEr
         machines.iter().map(|m| crate::remote::view(&st, m)).collect()
     };
     core.flush_observed().await?;
+    if guest.is_some() {
+        terminals.iter_mut().for_each(crate::share::scrub_record);
+        hidden_finished = 0;
+    }
     Ok(ListResult { terminals, hidden_finished, machines })
 }
 
 async fn terminal_get(core: Ctx<'_>, p: TerminalParams) -> Result<Public, RpcError> {
     let id = resolve(core, &p.terminal)?;
+    core.principal.authorize_terminal(&record(core, id)?)?;
     core.saw(p.caller.as_deref(), id);
-    let result = record(core, id).map(Public);
+    let result = record(core, id).map(|mut t| {
+        if core.principal.is_guest() {
+            crate::share::scrub_terminal(&mut t);
+        }
+        Public(t)
+    });
     core.flush_observed().await?;
     result
 }
@@ -436,12 +484,18 @@ async fn terminal_label(core: Ctx<'_>, p: LabelParams) -> Result<Public, RpcErro
     result
 }
 
-async fn terminal_read(core: Ctx<'_>, p: ReadParams) -> Result<ReadResult, RpcError> {
+async fn terminal_read(core: Ctx<'_>, mut p: ReadParams) -> Result<ReadResult, RpcError> {
     let id = resolve(core, &p.terminal)?;
+    core.principal.authorize_terminal(&record(core, id)?)?;
+    if core.principal.is_guest() {
+        // Capped history, and never scroll a full-screen app for a guest:
+        // stitching types into it, which a share must never do.
+        p.lines = p.lines.min(crate::share::HISTORY_CAP);
+    }
     core.saw(p.caller.as_deref(), id);
     // A full-screen app keeps its history to itself: scroll it to read it.
     let full_screen = core.lock().screens.get(&id).is_some_and(|s| s.alt_screen());
-    if full_screen && p.lines > 0 {
+    if full_screen && p.lines > 0 && !core.principal.is_guest() {
         let lines = p.lines.min(FINISHED_LINES);
         let result = match core.stitch(id, lines).await {
             Some((text, complete, why)) => {
@@ -502,6 +556,7 @@ async fn terminal_attach(core: Ctx<'_>, p: AttachParams) -> Result<AttachResult,
         ));
     };
     let id = resolve(core, &p.terminal)?;
+    core.principal.authorize_terminal(&record(core, id)?)?;
     if p.caller.as_deref().and_then(crate::terminals::parse_id) == Some(id) {
         return Err(RpcError::new(
             "refused",
@@ -512,22 +567,30 @@ async fn terminal_attach(core: Ctx<'_>, p: AttachParams) -> Result<AttachResult,
             "attach from another terminal",
         ));
     }
+    // A share guest observes, whatever it asked for: forced here as well as
+    // at dispatch, so no path can hand a guest a typing viewer.
+    let guest = core.principal.is_guest();
     let req = crate::viewers::AttachRequest {
-        observe: p.observe,
-        resize_notifications: p.resize_notifications,
-        size_control: p.size_control,
-        history: p.history,
+        observe: p.observe || guest,
+        resize_notifications: guest || p.resize_notifications,
+        size_control: !guest && p.size_control,
+        history: if guest { p.history.min(crate::share::HISTORY_CAP) } else { p.history },
         size: (p.cols, p.rows),
-        display: p.display,
-        resumed: p.resumed,
+        display: if guest { Default::default() } else { p.display },
+        resumed: !guest && p.resumed,
     };
     let channel = core.attach(conn, id, req)?;
+    let mut shared = record(core, id)?;
+    if guest {
+        crate::share::scrub_terminal(&mut shared);
+    }
     Ok(AttachResult {
         channel,
-        terminal: Public(record(core, id)?),
-        resize_notifications: p.observe && p.resize_notifications && !p.size_control,
-        size_control: p.size_control,
-        automatic_input: true,
+        terminal: Public(shared),
+        resize_notifications: guest || (p.observe && p.resize_notifications && !p.size_control),
+        size_control: !guest && p.size_control,
+        automatic_input: !guest,
+        share: core.principal.grant().map(|grant| grant_info(core, grant)),
     })
 }
 
@@ -640,9 +703,26 @@ async fn events_subscribe(core: Ctx<'_>, p: SubscribeParams) -> Result<Subscribe
         Some(_) => Ok(t.to_string()),
         None => resolve(core, t).map(crate::terminals::address),
     };
-    let terminal = p.terminal.as_deref().map(address).transpose()?;
-    let children_of = p.children_of.as_deref().map(address).transpose()?;
-    let filter = Filter { terminal, children_of, labels: labels(&p.labels), docs: p.docs, here_only: from_afar(core) };
+    let guest = core.principal.grant().cloned();
+    // A guest's subscription is its scope, whatever it asked for: no docs,
+    // no children, no labels, no machine mirrors.
+    let (terminal, children_of, filter_labels, docs) = match &guest {
+        Some(grant) => (grant.scope.terminal_address().map(String::from), None, Default::default(), Vec::new()),
+        None => (
+            p.terminal.as_deref().map(address).transpose()?,
+            p.children_of.as_deref().map(address).transpose()?,
+            labels(&p.labels),
+            p.docs,
+        ),
+    };
+    let filter = Filter {
+        terminal,
+        children_of,
+        labels: filter_labels,
+        docs,
+        here_only: from_afar(core) || guest.is_some(),
+        share: guest.clone(),
+    };
     let (sink, channel) = match (core.conn, core.plain) {
         (Some(conn), _) => {
             let channel = conn.new_channel();
@@ -652,9 +732,22 @@ async fn events_subscribe(core: Ctx<'_>, p: SubscribeParams) -> Result<Subscribe
         (None, Some(slot)) => {
             let (tx, rx) = tokio::sync::mpsc::channel(crate::events::PLAIN_QUEUE);
             let behind = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            *slot.lock().unwrap_or_else(|p| p.into_inner()) =
-                Some(PlainSub { rx, behind: behind.clone(), filter: filter.clone() });
-            (Sink::Plain { tx, behind }, None)
+            *slot.lock().unwrap_or_else(|p| p.into_inner()) = Some(PlainSub {
+                rx,
+                behind: behind.clone(),
+                filter: filter.clone(),
+                share_id: guest.as_ref().map(|g| g.share_id.clone()),
+                token_id: guest.as_ref().map(|g| g.token_id.clone()),
+            });
+            (
+                Sink::Plain {
+                    tx,
+                    behind,
+                    share_id: guest.as_ref().map(|g| g.share_id.clone()),
+                    token_id: guest.as_ref().map(|g| g.token_id.clone()),
+                },
+                None,
+            )
         }
         (None, None) => return Err(RpcError::internal("no connection to deliver events on")),
     };
@@ -986,6 +1079,148 @@ async fn machine_rm(core: Ctx<'_>, p: MachineRmParams) -> Result<RemoveResult, R
     }
 
     Err(crate::machines::unknown(&core.lock().machines, &p.machine))
+}
+
+fn grant_info(core: Ctx<'_>, grant: &crate::share::Grant) -> ShareGrantInfo {
+    let remaining_ms = {
+        let st = core.lock();
+        st.shares.get(&grant.share_id).and_then(|share| {
+            let guest = share.guests.iter().find(|g| g.id == grant.token_id);
+            match (share.remaining_ms(), guest.and_then(|g| g.remaining_ms())) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            }
+        })
+    };
+    ShareGrantInfo {
+        id: grant.share_id.clone(),
+        token_id: grant.token_id.clone(),
+        label: grant.label.clone(),
+        scope: grant.scope.as_str().into(),
+        terminal: grant.scope.terminal_address().map(String::from),
+        mode: grant.mode.as_str().into(),
+        expires_ms: grant.expires_ms,
+        remaining_ms,
+    }
+}
+
+/// Share management is the host's alone: local endpoint, never a guest,
+/// never a peer or network line.
+fn require_share_host(core: Ctx<'_>) -> Result<(), RpcError> {
+    if !matches!(core.principal, crate::access::Principal::Local) || from_afar(core) {
+        return Err(RpcError::new("denied", "manage shares from this core's console", ""));
+    }
+    Ok(())
+}
+
+fn share_info(core: &Core, share: &crate::share::Share) -> ShareInfo {
+    let endpoint =
+        core.lock().share_endpoints.get(&share.id).map(|(path, _)| path.display().to_string()).unwrap_or_default();
+    ShareInfo {
+        id: share.id.clone(),
+        scope: share.scope.as_str().into(),
+        terminal: share.scope.terminal_address().map(String::from),
+        mode: share.mode.as_str().into(),
+        endpoint,
+        created_ms: share.created_ms,
+        expires_ms: share.expires_ms,
+        remaining_ms: share.remaining_ms(),
+        joins: share.joins,
+        guests: share
+            .guests
+            .iter()
+            .filter(|g| !g.expired())
+            .map(|g| ShareGuestInfo {
+                id: g.id.clone(),
+                label: g.label.clone(),
+                mode: g.mode.as_str().into(),
+                expires_ms: g.expires_ms,
+                remaining_ms: g.remaining_ms(),
+                joins: g.joins,
+            })
+            .collect(),
+    }
+}
+
+fn ttl(ttl_seconds: Option<u64>, default: Option<u64>) -> Result<Option<u64>, RpcError> {
+    match ttl_seconds {
+        None => Ok(default),
+        Some(0) => Ok(None), // explicit "until stopped"
+        Some(secs) if secs <= 604_800 => Ok(Some(secs)),
+        Some(secs) => Err(RpcError::invalid_params(format!("ttl_seconds must be at most 604800, not {secs}"))),
+    }
+}
+
+async fn share_create(core: Ctx<'_>, p: ShareCreateParams) -> Result<ShareCreateResult, RpcError> {
+    require_share_host(core)?;
+    let mode = crate::share::Mode::parse(p.mode.as_deref().unwrap_or("view"))?;
+    // Single pane only in v1: all-scope is a later, wider scope on the
+    // same principal and is refused here, never silently widened.
+    let scope = match (p.scope.as_deref(), &p.terminal) {
+        (None | Some("one"), Some(terminal)) => {
+            let id = resolve(core, terminal)?;
+            let t = record(core, id)?;
+            if !t.is_live() {
+                return Err(RpcError::new(
+                    "finished",
+                    format!("{} has finished; only a live terminal can be shared", t.address),
+                    "hc ls shows live terminals",
+                ));
+            }
+            crate::share::Scope::One { terminal: id, address: t.address.clone(), created_ms: t.created_ms }
+        }
+        (None | Some("one"), None) => return Err(RpcError::invalid_params("a share needs a terminal")),
+        (Some("all"), _) => {
+            return Err(RpcError::invalid_params("scope all is not available yet; share one terminal"));
+        }
+        (Some(other), _) => return Err(RpcError::invalid_params(format!("scope must be one, not {other:?}"))),
+    };
+    let label = p.label.as_deref().unwrap_or("guest");
+    if label.is_empty() || label.len() > 64 || label.chars().any(char::is_control) {
+        return Err(RpcError::invalid_params("label must be 1-64 printable characters"));
+    }
+    let (share, guest, token) = {
+        let mut st = core.lock();
+        st.shares.create(scope, mode, ttl(p.ttl_seconds, Some(3600))?, label, now_ms())
+    };
+    // The endpoint is the share: if it cannot listen, there is no share.
+    if let Err(e) = crate::server::spawn_share_endpoint(core.core.clone(), &share.id) {
+        core.lock().shares.remove(&share.id);
+        return Err(RpcError::new("unavailable", format!("share endpoint could not listen: {e}"), ""));
+    }
+    eprintln!(
+        "core: share {} created scope={} mode={} terminal={} expires_ms={:?}",
+        share.id,
+        share.scope.as_str(),
+        share.mode.as_str(),
+        share.scope.terminal_address().unwrap_or("-"),
+        share.expires_ms
+    );
+    Ok(ShareCreateResult { share: share_info(core, &share), token_id: guest.id, label: guest.label, token })
+}
+
+async fn share_list(core: Ctx<'_>, _: Empty) -> Result<ShareListResult, RpcError> {
+    require_share_host(core)?;
+    crate::server::sweep_shares(core.core);
+    let shares = core.lock().shares.list(now_ms());
+    Ok(ShareListResult { shares: shares.iter().map(|s| share_info(core, s)).collect() })
+}
+
+async fn share_revoke(core: Ctx<'_>, p: ShareRevokeParams) -> Result<ShareRevokeResult, RpcError> {
+    require_share_host(core)?;
+    let share = core.lock().shares.revoke(&p.id)?;
+    crate::server::close_share(core.core, &share.id, "share revoked by host");
+    eprintln!("core: share {} revoked by host", share.id);
+    Ok(ShareRevokeResult { revoked: share_info(core, &share) })
+}
+
+async fn share_extend(core: Ctx<'_>, p: ShareExtendParams) -> Result<ShareExtendResult, RpcError> {
+    require_share_host(core)?;
+    if p.by_seconds == 0 || p.by_seconds > 604_800 {
+        return Err(RpcError::invalid_params("by_seconds must be 1..=604800"));
+    }
+    let share = core.lock().shares.extend(&p.id, p.by_seconds, now_ms())?;
+    Ok(ShareExtendResult { share: share_info(core, &share) })
 }
 
 async fn rpc_discover(_: Ctx<'_>, _: Empty) -> Result<serde_json::Value, RpcError> {

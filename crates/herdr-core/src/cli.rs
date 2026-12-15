@@ -18,6 +18,7 @@ mod network;
 mod output;
 mod run;
 mod server;
+mod share;
 mod tailscale;
 mod update;
 use file::*;
@@ -26,6 +27,7 @@ use network::*;
 use output::*;
 use run::*;
 use server::*;
+use share::*;
 use tailscale::*;
 use update::*;
 
@@ -96,6 +98,11 @@ enum Cmd {
     Machine {
         #[command(subcommand)]
         action: MachineCmd,
+    },
+    /// Share a terminal observe-only: a scoped endpoint guests join with a token.
+    Share {
+        #[command(subcommand)]
+        action: ShareCmd,
     },
     /// Sign in to Herdr Cloud to start or attach your encrypted device network.
     #[command(hide = true)]
@@ -671,6 +678,7 @@ fn run(cmd: Option<Cmd>, json: bool, asked: bool) -> Result<Option<Out>, RpcErro
         Cmd::Update { from: Some(from), force, .. } => update(&paths, &from, force)?,
         Cmd::Machine { action } => machine(&paths, action, call)?,
         Cmd::Tailscale { action } => tailscale(&paths, action)?,
+        Cmd::Share { action } => share(action, call)?,
         Cmd::File { action } => match file(action, asked, call)? {
             Some(out) => out,
             None => return Ok(None),
@@ -895,6 +903,10 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("machine rm", "machine.rm"),
     ("machine access", "machine.access"),
     ("machine block", "machine.block"),
+    ("share create", "share.create"),
+    ("share ls", "share.list"),
+    ("share revoke", "share.revoke"),
+    ("share extend", "share.extend"),
 ];
 /// Methods without a command: handshake, opaque document storage, and the
 /// pieces of a put between cores.

@@ -116,6 +116,19 @@ machine `hc tailscale enable` + `hc tailscale allow` (WhoIs allowlist,
 `hc machine add --tailscale <host>` and used like other machines. Never enable it or widen its allowlist unless the
 user asked — it exposes shell-equivalent RPC to allowlisted tailnet
 peers.
+## Share one terminal, observe-only
+
+```sh
+hc share create t7 --mode view --ttl 1h --label alice  # prints endpoint + guest token once
+hc share ls                                            # live shares, guests, time left
+hc share extend <id> --by 1h                           # only before expiry
+hc share revoke <id>                                   # endpoint closes, guests cut
+```
+
+Many shares can run at once (different panes to different people, or the
+same pane to several guests); each is isolated with its own token, mode
+and expiry. The guest joins the share endpoint with the token and can
+only observe that one terminal. Treat the token like a password.
 
 ## Clean up and stay safe
 

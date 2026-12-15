@@ -40,6 +40,13 @@ Machines
   machine add|ls|login|update|rename|rm   machines over SSH, a command, or Tailscale
                               (--via 'fly ssh console -a x --pty=false -C')
 
+Sharing
+  share create <t>            observe-only endpoint for a guest with a token
+                              (--mode view|pointer, --ttl 15m|1h|8h|until-stopped)
+  share ls                    live shares, guests and time left
+  share extend <id> [--by 1h] keep a live share going (expired is dead)
+  share revoke <id>           close the endpoint, cut its guests
+
 No terminal
   exec [--on m] <cmd>         run it, print exactly what it wrote, exit with its code
                               (-i: feed it what is piped in)
@@ -614,6 +621,86 @@ Options:
 
 ```text
 Usage: hc server stop [OPTIONS]
+
+Options:
+      --json  JSON output even in a terminal
+  -h, --help  Print help
+```
+
+## hc share
+
+```text
+Share a terminal observe-only: a scoped endpoint guests join with a token
+
+Usage: hc share [OPTIONS] <COMMAND>
+
+Commands:
+  create  Share one terminal observe-only: prints the endpoint and the guest token (shown once)
+  ls      List live shares, their guests and time left
+  revoke  Revoke a share: its endpoint closes and its guests are cut. Other shares are uninterrupted
+  extend  Extend a live share's expiry (before it expires; expired is dead)
+  help    Print this message or the help of the given subcommand(s)
+
+Options:
+      --json  JSON output even in a terminal
+  -h, --help  Print help
+```
+
+## hc share create
+
+```text
+Share one terminal observe-only: prints the endpoint and the guest token (shown once)
+
+Usage: hc share create [OPTIONS] <TERMINAL>
+
+Arguments:
+  <TERMINAL>  The terminal to share (t7 or a name)
+
+Options:
+      --json           JSON output even in a terminal
+      --mode <MODE>    view (default) or pointer [default: view]
+      --ttl <TTL>      How long the share lives: 15m, 1h (default), 8h, 7d, or plain seconds. "until-stopped" is no expiry, an explicit choice [default: 1h]
+      --label <LABEL>  Label for the guest token, named in audit [default: guest]
+  -h, --help           Print help
+```
+
+## hc share extend
+
+```text
+Extend a live share's expiry (before it expires; expired is dead)
+
+Usage: hc share extend [OPTIONS] <ID>
+
+Arguments:
+  <ID>  The share id, or an unambiguous prefix
+
+Options:
+      --by <BY>  How much longer: 15m, 1h, 8h, 7d, or plain seconds [default: 1h]
+      --json     JSON output even in a terminal
+  -h, --help     Print help
+```
+
+## hc share ls
+
+```text
+List live shares, their guests and time left
+
+Usage: hc share ls [OPTIONS]
+
+Options:
+      --json  JSON output even in a terminal
+  -h, --help  Print help
+```
+
+## hc share revoke
+
+```text
+Revoke a share: its endpoint closes and its guests are cut. Other shares are uninterrupted
+
+Usage: hc share revoke [OPTIONS] <ID>
+
+Arguments:
+  <ID>  The share id, or an unambiguous prefix
 
 Options:
       --json  JSON output even in a terminal
