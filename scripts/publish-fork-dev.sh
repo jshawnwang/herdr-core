@@ -13,7 +13,13 @@
 # It is a prerelease (never "Latest"), never a v* tag, and the
 # binary inside reports the upstream base version; VERSION.txt
 # in each tarball and the notes below carry the fork commit.
-# Consumers pin sha256 + commit, because the dev tag moves.
+#
+# Alongside the rolling `dev`, each build also gets an immutable
+# per-commit prerelease `dev-<short12>` with the same assets,
+# created once and never clobbered or moved. Pinned consumers
+# must use the immutable URL + sha256 + commit: the rolling dev
+# assets are replaced on every master build, so a pin against
+# `dev` breaks (fail-closed) at the next fork merge.
 #
 # Usage: GITHUB_SHA=<sha> sh scripts/publish-fork-dev.sh [dist-dir]
 # Needs: gh (authenticated; in CI GH_TOKEN with contents: write),
@@ -101,3 +107,37 @@ else
 fi
 
 echo "fork dev prerelease updated: https://github.com/${repo}/releases/download/${tag}/${asset_arm}"
+
+# Immutable per-commit prerelease: same assets, tag dev-<short12>,
+# created once, never edited/clobbered/moved. A re-run for the
+# same commit skips it (assets for a commit are final).
+short=$(printf '%s' "$sha" | cut -c1-12)
+itag="dev-${short}"
+if gh release view "$itag" --repo "$repo" >/dev/null 2>&1; then
+  echo "immutable prerelease ${itag} already exists, leaving it untouched"
+else
+  inotes="$(mktemp)"
+  cat > "$inotes" <<EOF
+Immutable **fork dev** build of herdr-core (\`hc\`) at fork
+commit \`${sha}\`, static musl linux x86_64 + aarch64. Same
+assets as the rolling \`dev\` prerelease at publish time, but
+this tag never moves and its assets are never replaced, so
+pinned consumers can rely on it. Not a formal release and not
+an upstream release; see \`docs/fork.md\`.
+
+- Binary version: \`hc ${base}\` (upstream base version, unchanged)
+- Fork commit: \`${sha}\`
+- Each tarball contains \`herdr-core\`, \`LICENSE\`,
+  \`THIRD-PARTY-NOTICES\`, and \`VERSION.txt\`
+
+Pin this URL plus the tarball/binary sha256 and fork commit,
+and fail closed on mismatch.
+EOF
+  gh release create "$itag" "$dist/$asset_x86" "$dist/$asset_arm" \
+    "$dist/SHA256SUMS.txt" --repo "$repo" --prerelease --latest=false \
+    --target "$sha" \
+    --title "herdr-core fork dev hc ${base} @ ${short} (musl, immutable)" \
+    --notes-file "$inotes"
+  rm -f "$inotes"
+  echo "immutable prerelease created: https://github.com/${repo}/releases/download/${itag}/${asset_arm}"
+fi
