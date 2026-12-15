@@ -10,8 +10,8 @@
 //! no parallel `authorize()` per feature. Most-restrictive wins: a scoped
 //! principal never gains a method or terminal its grant does not cover.
 //!
-//! Secret primitives are shared, parameters are not. `ShareToken` is
-//! >=256-bit, so a fast hash at rest is fine. `PairingCode` (reserved for
+//! Secret primitives are shared, parameters are not. `ShareToken` carries
+//! at least 256 bits, so a fast hash at rest is fine. `PairingCode` (reserved for
 //! the tailnet pairing bootstrap) is a low-entropy human code: it needs
 //! minutes-scale expiry, single use, strict rate-limit/lockout and an
 //! in-memory verifier, never a persisted fast hash of a small space. The
