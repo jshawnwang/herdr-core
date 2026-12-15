@@ -485,11 +485,15 @@ fn remote_misses_and_renames_keep_subscribers_on_the_current_machine() {
         let mut st = core.lock();
         st.events.seq = 7;
         st.machines.push(machine.clone());
-        core.subscribe(&mut st, Filter::default(), Sink::Plain { tx, behind: Arc::new(AtomicBool::new(false)) });
+        core.subscribe(
+            &mut st,
+            Filter::default(),
+            Sink::Plain { tx, behind: Arc::new(AtomicBool::new(false)), share_id: None, token_id: None },
+        );
         core.subscribe(
             &mut st,
             Filter { terminal: Some("t1".into()), ..Default::default() },
-            Sink::Plain { tx: filtered_tx, behind: Arc::new(AtomicBool::new(false)) },
+            Sink::Plain { tx: filtered_tx, behind: Arc::new(AtomicBool::new(false)), share_id: None, token_id: None },
         );
     }
     let (frames, _rx) = mpsc::unbounded_channel();
