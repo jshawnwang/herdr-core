@@ -30,6 +30,11 @@ State files use the filesystem's directory permissions; core does not install a 
 
 Do not expose the socket or forward the raw API to people you would not trust with a shell on that machine.
 
+The one opt-in exception is the [Tailscale listener](tailscale.md):
+off by default, bound to one tailnet IP, WhoIs-allowlisted before
+any RPC, audited, and never through Funnel. Enabled-but-broken
+config leaves it down (degraded) rather than guessing.
+
 ## Sessions
 
 The default session is named default.

@@ -15,7 +15,7 @@ at startup, after the core's own enable attempt, and about every minute.
 Until the first check finishes, the result is null.
 This reports logout protection, not survival across a reboot.
 
-[Back to the README](../README.md) · [Command reference](commands.md#hc-machine)
+[Back to the README](../README.md) · [Command reference](commands.md#hc-machine) · [Tailscale listener](tailscale.md) (peer side; dialing a machine over Tailscale is a later slice)
 
 ## Add a machine over SSH
 
