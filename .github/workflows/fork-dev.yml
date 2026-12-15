@@ -1,0 +1,162 @@
+# Fork-only dev build (see docs/fork.md): static musl hc for
+# linux x86_64 + aarch64, same shape as upstream's Linux release
+# builds, published to a rolling `dev` prerelease with stable
+# download URLs. Upstream's tag-driven release.yml is untouched;
+# this workflow never pushes a v* tag and never marks Latest.
+#
+# Pull requests build + smoke-test only. Publishing happens on
+# master pushes and manual dispatch on master.
+name: fork-dev
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fork-dev-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  RUST_TOOLCHAIN: 1.95.0
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: linux-x86_64, target: x86_64-unknown-linux-musl, runner: ubuntu-latest, machine: 62 }
+          - { name: linux-aarch64, target: aarch64-unknown-linux-musl, runner: ubuntu-22.04-arm, machine: 183 }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 75
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          targets: ${{ matrix.target }}
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.16.0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ${{ matrix.target }}-fork-dev
+          cache-workspace-crates: true
+          cache-bin: false
+          save-if: ${{ github.ref == 'refs/heads/master' }}
+      - name: Build
+        run: cargo build --release --locked --target ${{ matrix.target }} -p herdr-core
+        env:
+          CC_x86_64_unknown_linux_musl: ${{ github.workspace }}/scripts/zig-cc-cross.sh
+          CC_aarch64_unknown_linux_musl: ${{ github.workspace }}/scripts/zig-cc-cross.sh
+      - name: ELF gate, version honesty, real hc smoke
+        env:
+          BIN: target/${{ matrix.target }}/release/herdr-core
+          EXPECT_MACHINE: ${{ matrix.machine }}
+        run: |
+          set -euo pipefail
+          file "$BIN"
+          file "$BIN" | grep -q 'static' || { echo "not static"; exit 1; }
+          python3 - "$BIN" "$EXPECT_MACHINE" <<'PY'
+          import struct, sys
+          path, want = sys.argv[1], int(sys.argv[2])
+          data = open(path, "rb").read()
+          assert data[:4] == b"\x7fELF" and data[4] == 2 and data[5] == 1, "not 64-bit LE ELF"
+          e_type, e_machine = struct.unpack_from("<HH", data, 16)
+          e_phoff = struct.unpack_from("<Q", data, 32)[0]
+          e_phentsize, e_phnum = struct.unpack_from("<HH", data, 54)
+          kinds = {struct.unpack_from("<I", data, e_phoff + i * e_phentsize)[0] for i in range(e_phnum)}
+          print(f"ELF: e_type={e_type} e_machine={e_machine} interp={3 in kinds} dynamic={2 in kinds} bytes={len(data)}")
+          assert e_machine == want, f"e_machine {e_machine} != {want}"
+          assert 3 not in kinds, "PT_INTERP present: not a plain static binary"
+          assert 2 not in kinds, "PT_DYNAMIC present: dynamic deps"
+          PY
+          base=$(sed -n 's/^version = "\(.*\)"/\1/p' crates/herdr-core/Cargo.toml | head -1)
+          got=$("$BIN" --version)
+          echo "version: $got (base $base, fork commit $GITHUB_SHA)"
+          [ "$got" = "hc $base" ] || { echo "binary version must stay the upstream base version"; exit 1; }
+          "$BIN" --help >/dev/null
+          # Real run, isolated session + scratch dirs, never the
+          # runner's real core (none) or home state.
+          scratch=$(mktemp -d)
+          export HOME="$scratch/home" XDG_STATE_HOME="$scratch/state" XDG_RUNTIME_DIR="$scratch/run"
+          export HC_SESSION=fork-dev-smoke HC_SOCKET="$scratch/hc.sock"
+          mkdir -p "$HOME" "$XDG_STATE_HOME" "$XDG_RUNTIME_DIR"
+          cleanup() { "$BIN" server stop >/dev/null 2>&1 || true; }
+          trap cleanup EXIT
+          "$BIN" server start
+          "$BIN" run --bg --name smoke /bin/sh -c 'echo fork-dev-smoke-ok; sleep 5'
+          "$BIN" ls
+          "$BIN" ls | grep -q smoke || { echo "smoke terminal not listed"; exit 1; }
+          cleanup
+          trap - EXIT
+          echo "real hc smoke: PASS (${{ matrix.name }})"
+      - name: Pack
+        run: |
+          set -euo pipefail
+          base=$(sed -n 's/^version = "\(.*\)"/\1/p' crates/herdr-core/Cargo.toml | head -1)
+          stage=$(mktemp -d)
+          cp "target/${{ matrix.target }}/release/herdr-core" "$stage/herdr-core"
+          chmod 755 "$stage/herdr-core"
+          cp LICENSE "$stage/LICENSE"
+          cp crates/herdr-core/THIRD-PARTY-NOTICES "$stage/THIRD-PARTY-NOTICES"
+          {
+            echo "herdr-core $base (fork dev build, ${{ matrix.name }}, static musl)"
+            echo "fork commit $GITHUB_SHA"
+            echo "source https://github.com/${GITHUB_REPOSITORY}/commit/$GITHUB_SHA"
+            echo "binary reports upstream base version: hc $base"
+            echo "license Apache-2.0 (see LICENSE + THIRD-PARTY-NOTICES)"
+          } > "$stage/VERSION.txt"
+          mkdir -p dist
+          tar -czf "dist/herdr-core-${{ matrix.name }}.tar.gz" -C "$stage" \
+            herdr-core LICENSE THIRD-PARTY-NOTICES VERSION.txt
+          ls -lh dist
+          sha256sum "dist/herdr-core-${{ matrix.name }}.tar.gz"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fork-dev-${{ matrix.name }}
+          path: dist/herdr-core-${{ matrix.name }}.tar.gz
+          if-no-files-found: error
+          retention-days: 14
+
+  publish:
+    needs: build
+    if: github.ref == 'refs/heads/master' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish rolling dev prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          ls -lh dist
+          sh scripts/publish-fork-dev.sh dist
+          {
+            echo "### fork dev build (static musl x86_64 + aarch64, rolling prerelease)"
+            echo '```sh'
+            echo "wget https://github.com/${GITHUB_REPOSITORY}/releases/download/dev/herdr-core-linux-aarch64.tar.gz"
+            echo "wget https://github.com/${GITHUB_REPOSITORY}/releases/download/dev/SHA256SUMS.txt"
+            echo "sha256sum -c SHA256SUMS.txt"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
