@@ -17,6 +17,17 @@
             "description": "True only when the entire path sends RESIZE before replacement paints.\nFalse or absent means the observer must track size changes separately.",
             "type": "boolean"
           },
+          "share": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ShareGrantInfo"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "On a share endpoint: the grant, with expiry for the guest banner."
+          },
           "size_control": {
             "description": "The entire attach path supports ordered SIZE_CONTROL (kind 7).",
             "type": "boolean"
@@ -360,6 +371,17 @@
               "type": "string"
             },
             "type": "array"
+          },
+          "share": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ShareGrantInfo"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "On a share endpoint, after token auth: the grant this connection\nholds. Absent on the main endpoint."
           },
           "version": {
             "type": "string"
@@ -1605,6 +1627,240 @@
         ],
         "type": "object"
       },
+      "ShareCreateResult": {
+        "properties": {
+          "label": {
+            "type": "string"
+          },
+          "share": {
+            "$ref": "#/components/schemas/ShareInfo"
+          },
+          "token": {
+            "description": "The capability token, shown once. Core keeps only its hash.",
+            "type": "string"
+          },
+          "token_id": {
+            "description": "The guest token's id.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "share",
+          "token_id",
+          "label",
+          "token"
+        ],
+        "type": "object"
+      },
+      "ShareExtendResult": {
+        "properties": {
+          "share": {
+            "$ref": "#/components/schemas/ShareInfo"
+          }
+        },
+        "required": [
+          "share"
+        ],
+        "type": "object"
+      },
+      "ShareGrantInfo": {
+        "description": "What a guest's hello on a share endpoint reports about its grant.",
+        "properties": {
+          "expires_ms": {
+            "description": "When the share expires; null means until stopped.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "id": {
+            "type": "string"
+          },
+          "label": {
+            "type": "string"
+          },
+          "mode": {
+            "description": "\"view\" or \"pointer\".",
+            "type": "string"
+          },
+          "remaining_ms": {
+            "description": "Milliseconds left before expiry; null when until stopped.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "scope": {
+            "description": "\"one\" (the only scope in v1).",
+            "type": "string"
+          },
+          "terminal": {
+            "description": "The shared terminal's address.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "token_id": {
+            "description": "The guest token this connection authenticated with.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "token_id",
+          "label",
+          "scope",
+          "mode"
+        ],
+        "type": "object"
+      },
+      "ShareGuestInfo": {
+        "description": "One guest token as the host sees it. Never carries the token or its hash.",
+        "properties": {
+          "expires_ms": {
+            "description": "Its own expiry; null means it dies with the share.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "id": {
+            "type": "string"
+          },
+          "joins": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "label": {
+            "type": "string"
+          },
+          "mode": {
+            "description": "\"view\" or \"pointer\"; never above the share's mode.",
+            "type": "string"
+          },
+          "remaining_ms": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "label",
+          "mode",
+          "joins"
+        ],
+        "type": "object"
+      },
+      "ShareInfo": {
+        "description": "A share as the host sees it. Never carries the token.",
+        "properties": {
+          "created_ms": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "endpoint": {
+            "description": "The share endpoint a guest connects to (a local socket path or pipe\nname). The endpoint is not the secret; the token is.",
+            "type": "string"
+          },
+          "expires_ms": {
+            "description": "When it expires; null means the host explicitly chose \"until\nstopped\" (no expiry).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "guests": {
+            "description": "Live guest tokens under this share (metadata only).",
+            "items": {
+              "$ref": "#/components/schemas/ShareGuestInfo"
+            },
+            "type": "array"
+          },
+          "id": {
+            "type": "string"
+          },
+          "joins": {
+            "description": "Guests that have joined with a token.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "mode": {
+            "description": "\"view\" or \"pointer\".",
+            "type": "string"
+          },
+          "remaining_ms": {
+            "description": "Milliseconds left before expiry, for countdowns; null when the\nshare runs until stopped.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "scope": {
+            "description": "\"one\" (the only scope in v1).",
+            "type": "string"
+          },
+          "terminal": {
+            "description": "The shared terminal's address.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "scope",
+          "mode",
+          "endpoint",
+          "created_ms",
+          "joins",
+          "guests"
+        ],
+        "type": "object"
+      },
+      "ShareListResult": {
+        "properties": {
+          "shares": {
+            "items": {
+              "$ref": "#/components/schemas/ShareInfo"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "shares"
+        ],
+        "type": "object"
+      },
+      "ShareRevokeResult": {
+        "properties": {
+          "revoked": {
+            "$ref": "#/components/schemas/ShareInfo"
+          }
+        },
+        "required": [
+          "revoked"
+        ],
+        "type": "object"
+      },
       "Status": {
         "description": "One 7501 record. Words are the program's own; nothing is translated.",
         "properties": {
@@ -2192,6 +2448,18 @@
             "minimum": 0,
             "type": [
               "integer",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "On a share endpoint only: the share's capability token. The main\nendpoint refuses it; a share is its own endpoint.",
+          "name": "share_token",
+          "required": false,
+          "schema": {
+            "description": "On a share endpoint only: the share's capability token. The main\nendpoint refuses it; a share is its own endpoint.",
+            "type": [
+              "string",
               "null"
             ]
           }
@@ -5722,6 +5990,233 @@
         "name": "result",
         "schema": {
           "$ref": "#/components/schemas/NetworkBlockResult"
+        }
+      }
+    },
+    {
+      "description": "Create a scoped share: a new observe-only endpoint for one terminal, view or pointer mode, expiring after ttl_seconds. Returns the endpoint and the guest capability token once; core keeps only its hash. Local only.",
+      "errors": [
+        {
+          "code": -32602,
+          "data": {
+            "kind": "invalid_params"
+          },
+          "message": "invalid_params"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "not_found"
+          },
+          "message": "not_found"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "denied"
+          },
+          "message": "denied"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "unavailable"
+          },
+          "message": "unavailable"
+        }
+      ],
+      "name": "share.create",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "Label for the guest token (default \"guest\"), named in audit.\nOne token is issued at create; issuing more per-guest tokens is a\nlater slice (the store is already per-guest).",
+          "name": "label",
+          "required": false,
+          "schema": {
+            "description": "Label for the guest token (default \"guest\"), named in audit.\nOne token is issued at create; issuing more per-guest tokens is a\nlater slice (the store is already per-guest).",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "\"view\" (default) or \"pointer\" (presence, a later slice; stored and\nenforced now).",
+          "name": "mode",
+          "required": false,
+          "schema": {
+            "description": "\"view\" (default) or \"pointer\" (presence, a later slice; stored and\nenforced now).",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "\"one\" (the only scope in v1; \"all\" is refused, not widened).\nOptional, defaults to \"one\".",
+          "name": "scope",
+          "required": false,
+          "schema": {
+            "description": "\"one\" (the only scope in v1; \"all\" is refused, not widened).\nOptional, defaults to \"one\".",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "The terminal to share.",
+          "name": "terminal",
+          "required": false,
+          "schema": {
+            "description": "The terminal to share.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "Seconds until the share expires (default 3600, at most 604800).\nZero is \"until stopped\": no expiry, only as an explicit host choice.",
+          "name": "ttl_seconds",
+          "required": false,
+          "schema": {
+            "description": "Seconds until the share expires (default 3600, at most 604800).\nZero is \"until stopped\": no expiry, only as an explicit host choice.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/ShareCreateResult"
+        }
+      }
+    },
+    {
+      "description": "Live shares on this core: scope, mode, endpoint, expiry, joins. Never tokens. Local only.",
+      "errors": [
+        {
+          "code": -32000,
+          "data": {
+            "kind": "denied"
+          },
+          "message": "denied"
+        }
+      ],
+      "name": "share.list",
+      "paramStructure": "by-name",
+      "params": [],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/ShareListResult"
+        }
+      }
+    },
+    {
+      "description": "Revoke a share by id or prefix: its endpoint closes and its guests are cut. Local only.",
+      "errors": [
+        {
+          "code": -32602,
+          "data": {
+            "kind": "invalid_params"
+          },
+          "message": "invalid_params"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "not_found"
+          },
+          "message": "not_found"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "denied"
+          },
+          "message": "denied"
+        }
+      ],
+      "name": "share.revoke",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "The share id, or an unambiguous prefix of it.",
+          "name": "id",
+          "required": true,
+          "schema": {
+            "description": "The share id, or an unambiguous prefix of it.",
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/ShareRevokeResult"
+        }
+      }
+    },
+    {
+      "description": "Extend a live share's expiry by by_seconds, before it expires. An expired share is dead forever and cannot be extended. Local only.",
+      "errors": [
+        {
+          "code": -32602,
+          "data": {
+            "kind": "invalid_params"
+          },
+          "message": "invalid_params"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "not_found"
+          },
+          "message": "not_found"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "denied"
+          },
+          "message": "denied"
+        }
+      ],
+      "name": "share.extend",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "Seconds to add to the expiry. Only a live share can be extended;\nan expired share is dead forever.",
+          "name": "by_seconds",
+          "required": true,
+          "schema": {
+            "description": "Seconds to add to the expiry. Only a live share can be extended;\nan expired share is dead forever.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        {
+          "description": "The share id, or an unambiguous prefix of it.",
+          "name": "id",
+          "required": true,
+          "schema": {
+            "description": "The share id, or an unambiguous prefix of it.",
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/ShareExtendResult"
         }
       }
     },
