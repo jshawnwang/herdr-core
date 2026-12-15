@@ -37,7 +37,7 @@ Talk to programs
 Machines
   tailscale enable|status|allow|pair
                               opt-in tailnet listener here (WhoIs allowlist)
-  machine add|ls|login|update|rename|rm   machines over SSH or a command
+  machine add|ls|login|update|rename|rm   machines over SSH, a command, or Tailscale
                               (--via 'fly ssh console -a x --pty=false -C')
 
 No terminal
@@ -359,6 +359,9 @@ Arguments:
 Options:
       --json               JSON output even in a terminal
       --via <COMMAND>      Reach it with this command instead of ssh: it is given a shell line to run there as its last argument, like ssh (`ssh -p 2222 -i key user@ip`, `fly ssh console -a app --pty=false -C`). It must pass bytes both ways untouched and ask nothing. Needs --name. On Windows, a program and its arguments (CommandLineToArgvW split, no shell), with the remote line appended as one argument, no console window; Unix stays an sh line. WSL: --via 'wsl.exe -d Ubuntu -e sh -c' --name wsl
+      --tailscale <HOST>   Reach it over Tailscale instead of ssh: the peer's MagicDNS name or tailnet IP, where its hc has `hc tailscale enable` on. This core dials TCP there (on a phone, through the Tailscale app VPN); the peer checks this device's tailnet identity against its allowlist
+      --port <PORT>        The peer's tailscale listener port (default 7420)
+      --pair <CODE>        One-time pairing code from `hc tailscale pair` there. Design-only: pairing is not implemented yet, and this is refused plainly rather than silently ignored. No password auth exists
       --hidden             Hide from interactive pickers and client sidebars (e.g. short-lived sandboxes). hc treats it like any other machine; remove it with `hc machine rm`
       --install            Copy this hc there when it has none or one too old, without asking (for scripts; in a terminal you are asked)
       --name <NAME>        What to call it here (default: the target's host)
