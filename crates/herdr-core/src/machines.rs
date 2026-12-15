@@ -20,6 +20,13 @@ pub struct Machine {
     /// argument, like ssh (a provider's own CLI, ssh with its options).
     #[serde(default)]
     pub via: bool,
+    /// Route kind: "tailscale" (TCP dial to target:port); absent in old
+    /// records, where via/network-target/ssh says it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route: Option<String>,
+    /// Tailscale listener port on the peer (default 7420 when added).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
     /// Short-lived (a sandbox for a task): clients may show it apart from the
     /// machines that stay. hc treats it like any other.
     #[serde(default)]
@@ -42,11 +49,32 @@ pub struct Machine {
 
 impl Machine {
     pub fn is_network(&self) -> bool {
-        !self.via && crate::network::is_target(&self.target)
+        !self.via && !self.is_tailscale() && crate::network::is_target(&self.target)
+    }
+
+    pub fn is_tailscale(&self) -> bool {
+        self.route.as_deref() == Some("tailscale")
+    }
+
+    /// ssh, via, network, or tailscale: how this machine is reached.
+    pub fn route_kind(&self) -> &'static str {
+        if self.is_tailscale() {
+            "tailscale"
+        } else if self.via {
+            "via"
+        } else if self.is_network() {
+            "network"
+        } else {
+            "ssh"
+        }
     }
 
     pub fn reach(&self) -> Reach<'_> {
-        Reach { target: &self.target, via: self.via }
+        Reach {
+            target: &self.target,
+            via: self.via,
+            port: self.is_tailscale().then(|| self.port.unwrap_or(crate::tailscale::DEFAULT_PORT)),
+        }
     }
 }
 
@@ -54,19 +82,22 @@ pub(crate) fn update_hint(name: &str, network: bool) -> String {
     if network { "run `hc update` on that machine".into() } else { format!("hc machine update {name}") }
 }
 
-/// How hc gets there: `ssh <target> <line>`, or `<target> <line>` (`via`).
+/// How hc gets there: `ssh <target> <line>`, `<target> <line>` (`via`), or
+/// a TCP dial to `target:port` (tailscale: port is set, no ssh, no command).
 #[derive(Clone, Copy)]
 pub struct Reach<'a> {
     pub target: &'a str,
     pub via: bool,
+    pub port: Option<u16>,
 }
 
 impl Reach<'_> {
     /// Says how to add it again, for hints.
     fn add(&self) -> String {
-        match self.via {
-            true => crate::platform::via_add_hint(self.target),
-            false => format!("hc machine add {}", self.target),
+        match (self.via, self.port) {
+            (_, Some(port)) => format!("hc machine add --tailscale {} --port {port}", self.target),
+            (true, None) => crate::platform::via_add_hint(self.target),
+            (false, None) => format!("hc machine add {}", self.target),
         }
     }
 
@@ -158,6 +189,23 @@ pub fn default_name(target: &str, taken: impl Fn(&str) -> bool) -> Option<String
 /// words. A command (`via`) is one local command line.
 pub fn check_target(to: Reach) -> Result<(), RpcError> {
     let target = to.target;
+    if let Some(port) = to.port {
+        // A tailnet host: MagicDNS name or tailnet IP (v6 bracketed ok).
+        let host = target.strip_prefix('[').and_then(|t| t.strip_suffix(']')).unwrap_or(target);
+        let ok = port != 0
+            && host.chars().next().is_some_and(|c| c.is_ascii_alphanumeric())
+            && !target.contains("://")
+            && !target.contains('@')
+            && host
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || ".-_".contains(c) || (target.starts_with('[') && c == ':'));
+        if !ok {
+            return Err(RpcError::invalid_params(format!(
+                "bad tailscale host {target:?} port {port}: a MagicDNS name or tailnet IP, port 1-65535"
+            )));
+        }
+        return Ok(());
+    }
     if to.via {
         if target.trim().is_empty() || target.chars().any(char::is_control) {
             return Err(RpcError::invalid_params(format!("bad command {target:?}: one line, no control characters")));
@@ -170,6 +218,20 @@ pub fn check_target(to: Reach) -> Result<(), RpcError> {
     }
     if target.is_empty() || target.starts_with('-') || target.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return Err(RpcError::invalid_params(format!("bad ssh target {target:?}")));
+    }
+    Ok(())
+}
+
+/// A tailscale listener serves the session its core runs in; there is no
+/// per-dial session choice (unlike ssh, which starts `hc connect` there).
+/// Refuse plainly instead of silently ignoring `--session` — also for a
+/// hand-edited machines.json record, at dial time.
+pub fn check_dial_session(to: Reach, session: Option<&str>) -> Result<(), RpcError> {
+    if to.port.is_some() && session.is_some() {
+        return Err(RpcError::invalid_params(
+            "--session does not apply to --tailscale: the listener serves its core's session",
+        )
+        .with_hint("run the peer core in that session, or give another session's listener a different --port"));
     }
     Ok(())
 }
@@ -213,7 +275,9 @@ fn ssh(paths: &crate::paths::Paths, target: &str, extra: &[&str]) -> std::proces
 pub fn login(paths: &crate::paths::Paths, to: Reach) -> Result<(), RpcError> {
     check_target(to)?;
     let target = to.target;
-    if to.via || cfg!(windows) {
+    if to.via || to.port.is_some() || cfg!(windows) {
+        // Tailscale has no login to type: identity is the tailnet's, and
+        // `machine login` just reconnects (see cli/machine.rs).
         return Ok(());
     }
     paths.create_dirs().map_err(|e| RpcError::internal(e.to_string()))?;
@@ -229,7 +293,7 @@ pub fn login(paths: &crate::paths::Paths, to: Reach) -> Result<(), RpcError> {
 /// Ends the shared login to `target`, if one is up (a forgotten machine).
 pub fn logout(paths: &crate::paths::Paths, to: Reach) {
     let target = to.target;
-    if cfg!(unix) && std::env::var_os("HC_SSH").is_none() && !to.via {
+    if cfg!(unix) && std::env::var_os("HC_SSH").is_none() && !to.via && to.port.is_none() {
         let mut cmd = ssh(paths, target, &[]);
         cmd.args(["-O", "exit", target])
             .stdin(std::process::Stdio::null())
@@ -284,9 +348,14 @@ const NOT_HERE: &str = "herdr-core is not installed here";
 
 fn unreachable(to: Reach, why: &str) -> RpcError {
     let target = to.target;
-    let hint = match to.via {
-        true => format!("check that `{target} 'echo ok'` prints ok without asking anything"),
-        false => format!("check that `ssh {target}` logs in without a password prompt (keys or an agent)"),
+    let hint = match (to.via, to.port) {
+        (_, Some(port)) => format!(
+            "check Tailscale is up here and `hc tailscale status` on {target} shows its listener on port {port}"
+        ),
+        (true, None) => format!("check that `{target} 'echo ok'` prints ok without asking anything"),
+        (false, None) => {
+            format!("check that `ssh {target}` logs in without a password prompt (keys or an agent)")
+        }
     };
     RpcError::new("unreachable", format!("cannot reach {target}: {why}"), hint)
 }
@@ -324,6 +393,10 @@ pub async fn dial(
     session: Option<&str>,
     hello: Value,
 ) -> Result<Dialed, RpcError> {
+    if to.port.is_some() {
+        check_dial_session(to, session)?;
+        return dial_tcp(to, hello).await;
+    }
     let mut probe_windows = false;
     match dial_once(paths, to, session, hello.clone(), is_windows(to.target), &mut probe_windows).await {
         Err(e) if probe_windows => match dial_once(paths, to, session, hello, true, &mut probe_windows).await {
@@ -331,6 +404,66 @@ pub async fn dial(
             result => result,
         },
         other => other,
+    }
+}
+
+/// Tailscale dial: TCP to host:port, then the same framed hello the ssh
+/// pipe speaks. No LocalAPI here: on a phone the Tailscale app VPN routes
+/// the TCP; the peer checks our WhoIs identity and may answer one denied /
+/// unavailable error line (id null) and close — surfaced as-is, so the
+/// machine state says why instead of retrying blind.
+async fn dial_tcp(to: Reach<'_>, hello: Value) -> Result<Dialed, RpcError> {
+    check_target(to)?;
+    let port = to.port.expect("tailscale reach has a port");
+    let host = to.target.strip_prefix('[').and_then(|t| t.strip_suffix(']')).unwrap_or(to.target);
+    let stream = tokio::time::timeout(Duration::from_secs(10), tokio::net::TcpStream::connect((host, port)))
+        .await
+        .map_err(|_| unreachable(to, "no answer within 10 s"))?
+        .map_err(|e| unreachable(to, &e.to_string()))?;
+    let (read, mut stdin) = stream.into_split();
+    let mut params = json!({"generation": crate::api::GENERATION});
+    params.as_object_mut().unwrap().extend(hello.as_object().cloned().unwrap_or_default());
+    let req = json!({"jsonrpc": "2.0", "id": 1, "method": "hello", "params": params});
+    stdin.write_all(format!("{req}\n").as_bytes()).await.map_err(|e| unreachable(to, &e.to_string()))?;
+    let mut lines = BufReader::new(Box::new(read) as Reader);
+    // Bounded: a peer (or whatever answers at host:port) must not make us
+    // buffer an endless hello line. 64 KiB is far past any real hello.
+    const MAX_HELLO_LINE: u64 = 64 * 1024;
+    let reply = async {
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match tokio::io::AsyncReadExt::take(&mut lines, MAX_HELLO_LINE).read_line(&mut line).await {
+                Ok(1..) if line.len() as u64 >= MAX_HELLO_LINE && !line.ends_with('\n') => return None,
+                Ok(1..) => match serde_json::from_str::<Value>(&line) {
+                    Ok(reply) if reply["id"] == 1 || reply.get("error").is_some() => return Some(reply),
+                    _ => continue,
+                },
+                _ => return None,
+            }
+        }
+    };
+    let reply = match tokio::time::timeout(Duration::from_secs(20), reply).await {
+        Err(_) => return Err(unreachable(to, "no answer within 20 s")),
+        Ok(Some(reply)) => reply,
+        Ok(None) => return Err(unreachable(to, "the connection closed")),
+    };
+    match reply.get("error") {
+        Some(e) if e["data"]["kind"] == "unsupported_generation" => Err(RpcError::new(
+            "incompatible",
+            format!("hc on {} speaks another protocol generation", to.target),
+            "update hc on that machine",
+        )),
+        // denied / unavailable from the peer's allowlist check, plainly.
+        Some(e) => Err(RpcError::from_json(e)),
+        None => Ok(Dialed {
+            child: None,
+            stdin: Box::new(stdin),
+            stdout: lines,
+            stderr: None,
+            hello: reply["result"].clone(),
+            network: None,
+        }),
     }
 }
 
@@ -625,7 +758,7 @@ fn install_windows(paths: &crate::paths::Paths, target: &str, session: Option<&s
         .args(["-o", "ControlMaster=no"]);
     scp.args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=10"]);
     scp.arg(scratch.0.join("hc-install.zip")).arg(&script).arg(format!("{target}:"));
-    let to = Reach { target, via: false };
+    let to = Reach { target, via: false, port: None };
     let out = scp.output().map_err(|e| unreachable(to, &format!("cannot run scp: {e}")))?;
     if !out.status.success() {
         return Err(RpcError::new(
@@ -664,13 +797,44 @@ mod tests {
         assert_eq!(default_name("[::1]"), None);
         assert_eq!(default_name(&format!("{}-extra.example.com", "a".repeat(31))), Some("a".repeat(31)));
         assert_eq!(super::default_name("rohan", |name| name == "rohan"), Some("rohan-2".into()));
-        let ssh = |target| Reach { target, via: false };
+        let ssh = |target| Reach { target, via: false, port: None };
         assert!(check_target(ssh("-oProxyCommand=x")).is_err() && check_target(ssh("a b")).is_err());
-        assert!(check_target(Reach { target: "fly ssh console -C", via: true }).is_ok());
+        assert!(check_target(Reach { target: "fly ssh console -C", via: true, port: None }).is_ok());
         assert_eq!(platform("Darwin arm64"), "macos aarch64");
         assert_eq!(platform("Linux x86_64"), "linux x86_64");
         assert_eq!(platform("MINGW64_NT-10.0 x86_64"), "windows x86_64");
         assert_eq!(platform("MSYS_NT-10.0 x86_64"), "windows x86_64");
+    }
+
+    #[test]
+    fn tailscale_route_round_trips_and_old_records_still_load() {
+        let ts = Reach { target: "box.example.ts.net", via: false, port: Some(7420) };
+        assert!(check_target(ts).is_ok());
+        for bad in ["", "-x", "a b", "user@box", "https://box", "box:7420"] {
+            assert!(check_target(Reach { target: bad, via: false, port: Some(7420) }).is_err(), "{bad}");
+        }
+        assert!(check_target(Reach { target: "box", via: false, port: Some(0) }).is_err());
+        assert!(check_target(Reach { target: "[fd7a::1]", via: false, port: Some(7420) }).is_ok());
+        // --session never applies to a tailscale dial (hand-edited record too).
+        assert!(check_dial_session(ts, Some("other")).is_err());
+        assert!(check_dial_session(ts, None).is_ok());
+        assert!(check_dial_session(Reach { target: "vps", via: false, port: None }, Some("other")).is_ok());
+        // Old machines.json (no route/port) loads as ssh/via as before.
+        let old: Vec<Machine> = serde_json::from_str(
+            r#"[{"name":"vps","target":"vps","session":null,"id":"c1","host":"vps","version":"1"},
+                {"name":"wsl","target":"wsl.exe","via":true,"session":null,"id":"c2","host":"w","version":"1"}]"#,
+        )
+        .unwrap();
+        assert_eq!((old[0].route_kind(), old[1].route_kind()), ("ssh", "via"));
+        assert_eq!(old[0].reach().port, None);
+        let mut m = old[0].clone();
+        m.route = Some("tailscale".into());
+        m.port = Some(17420);
+        m.target = "box.example.ts.net".into();
+        let back: Machine = serde_json::from_str(&serde_json::to_string(&m).unwrap()).unwrap();
+        assert_eq!(back.route_kind(), "tailscale");
+        assert_eq!(back.reach().port, Some(17420));
+        assert!(!back.is_network());
     }
 
     #[test]
@@ -689,7 +853,7 @@ mod tests {
     #[test]
     fn a_windows_box_gets_one_line_cmd_and_powershell_read_alike() {
         let paths = crate::paths::Paths::from_env().unwrap();
-        let cmd = pipe(&paths, Reach { target: "winbox", via: false }, Some("s1"), true).unwrap();
+        let cmd = pipe(&paths, Reach { target: "winbox", via: false, port: None }, Some("s1"), true).unwrap();
         let line = cmd.as_std().get_args().last().unwrap().to_string_lossy().into_owned();
         assert_eq!(
             line,

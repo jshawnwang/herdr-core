@@ -27,7 +27,7 @@ Talk to programs
 Machines
   tailscale enable|status|allow|pair
                               opt-in tailnet listener here (WhoIs allowlist)
-  machine add|ls|login|update|rename|rm   machines over SSH or a command
+  machine add|ls|login|update|rename|rm   machines over SSH, a command, or Tailscale
                               (--via 'fly ssh console -a x --pty=false -C')
 
 No terminal
