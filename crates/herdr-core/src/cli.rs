@@ -903,6 +903,10 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("machine rm", "machine.rm"),
     ("machine access", "machine.access"),
     ("machine block", "machine.block"),
+    ("share create", "share.create"),
+    ("share ls", "share.list"),
+    ("share revoke", "share.revoke"),
+    ("share extend", "share.extend"),
 ];
 /// Methods without a command: handshake, opaque document storage, and the
 /// pieces of a put between cores.
