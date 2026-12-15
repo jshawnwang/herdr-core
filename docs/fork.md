@@ -66,9 +66,15 @@ manual `workflow_dispatch` on `master`):
   unchanged). The exact fork commit is in `VERSION.txt` inside each
   tarball and in the prerelease notes. The fork never fakes an
   upstream version number.
-- Consumers pin the tarball and binary sha256 plus the fork commit,
-  and fail closed on mismatch. The `dev` tag moves, so a pin — not
-  the URL — is what identifies a build.
+- Each build also gets an immutable per-commit prerelease
+  `dev-<short12>` (same assets, created once, never clobbered or
+  moved). Consumers pin the immutable URL
+  (`releases/download/dev-<short12>/herdr-core-linux-aarch64.tar.gz`)
+  plus tarball/binary sha256 and fork commit, and fail closed on
+  mismatch. Pinning the rolling `dev` URL breaks at the next fork
+  merge by design; `dev` is only the latest pointer. Commits
+  published before the immutable scheme have no `dev-<short12>`
+  tag.
 - The prerelease is never marked Latest, and no `v*` tag is pushed
   from this fork. Formal releases remain upstream's.
 
