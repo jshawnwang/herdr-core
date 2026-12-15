@@ -78,6 +78,20 @@ pub fn serve() -> io::Result<()> {
     // The winning serve is still single-threaded, including when launched by an old holder.
     let _ = platform::login_session();
     unsafe { crate::restart::restore(&paths) };
+    // Shares are in memory only: a leftover share socket from a previous
+    // core must never resurrect one. Clean them before anyone connects.
+    if let Some(dir) = paths.socket.parent() {
+        let stem = paths.socket.file_stem().and_then(|s| s.to_str()).unwrap_or("core");
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                if name.starts_with(&format!("{stem}.share-")) && name.ends_with(".sock") {
+                    platform::remove_endpoint(&entry.path());
+                }
+            }
+        }
+    }
     let info = load_identity(&paths.state, platform::machine_id())?;
     let socket = paths.socket.clone();
     let _shutdown_watch = platform::monitor_host_shutdown();
@@ -95,6 +109,7 @@ pub fn serve() -> io::Result<()> {
             loop {
                 tokio::time::sleep(std::time::Duration::from_secs(1)).await;
                 kept.clone().recover_kept(false).await;
+                sweep_shares(&kept);
             }
         });
         if let Some(jobs) = core.jobs_rx.lock().unwrap_or_else(|p| p.into_inner()).take() {
@@ -115,7 +130,7 @@ pub fn serve() -> io::Result<()> {
                 accepted = listener.accept() => {
                     match accepted {
                         Ok((read, write)) => {
-                            tokio::spawn(connection(core.clone(), read, write));
+                            tokio::spawn(connection(core.clone(), read, write, Endpoint::Main));
                         }
                         Err(err) => {
                             eprintln!("core: accept failed: {err}");
@@ -132,6 +147,11 @@ pub fn serve() -> io::Result<()> {
             }
         }
         platform::remove_endpoint(&socket);
+        let share_paths: Vec<_> = core.lock().share_endpoints.drain().map(|(_, (path, task))| (path, task)).collect();
+        for (path, task) in share_paths {
+            task.abort();
+            platform::remove_endpoint(&path);
+        }
         finish(&core).await
     })
 }
@@ -200,22 +220,173 @@ pub(crate) fn hostname() -> String {
     crate::addr::clean_name(name.split('.').next().unwrap_or_default())
 }
 
-/// A connection starts in plain mode (one JSON-RPC message per line);
-/// a successful `hello` with `framed: true` switches it to frames.
-async fn connection(core: Arc<Core>, read: platform::AsyncRead, write: Writer) -> io::Result<()> {
-    connection_as(core, read, write, None).await
+/// Which endpoint a connection arrived on. A share is its own endpoint: a
+/// filtered facade whose principal is that share. The main endpoint's
+/// full-access local dispatch is unchanged and refuses guest tokens.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Endpoint {
+    Main,
+    Share(String),
 }
 
-/// A connection with an authenticated Tailscale caller (None = local).
+/// A share endpoint's socket, beside the core socket in the same private
+/// runtime directory (a named pipe beside the core pipe on Windows).
+pub fn share_endpoint_path(core: &Core, share_id: &str) -> std::path::PathBuf {
+    let socket = &core.paths.socket;
+    let stem = socket.file_stem().and_then(|s| s.to_str()).unwrap_or("core");
+    socket.with_file_name(format!("{stem}.share-{share_id}.sock"))
+}
+
+/// Starts a share's endpoint listener. Locally a real listener; remotely
+/// (later slices) the share id is routed over the existing peer line, not
+/// a physical listener per share.
+pub fn spawn_share_endpoint(core: Arc<Core>, share_id: &str) -> io::Result<()> {
+    let path = share_endpoint_path(&core, share_id);
+    if path.as_os_str().len() > platform::MAX_SOCKET_PATH {
+        return Err(io::Error::other(format!("share endpoint path too long: {}", path.display())));
+    }
+    let bound = AsyncListener::bind(&path)?;
+    let mut listener = AsyncListener::serve(bound)?;
+    let id = share_id.to_string();
+    let accept_core = core.clone();
+    let task = tokio::spawn(async move {
+        loop {
+            match listener.accept().await {
+                Ok((read, write)) => {
+                    tokio::spawn(connection(accept_core.clone(), read, write, Endpoint::Share(id.clone())));
+                }
+                Err(err) => {
+                    eprintln!("core: share {id} accept failed: {err}");
+                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                }
+            }
+        }
+    });
+    core.lock().share_endpoints.insert(share_id.to_string(), (path, task.abort_handle()));
+    Ok(())
+}
+
+/// Closes a share's endpoint and cuts its guests, with the honest reason
+/// (host revoke, expiry and pane-exit stay distinct in guest message and
+/// audit). New joins are refused because the listener is gone.
+pub fn close_share(core: &Arc<Core>, share_id: &str, reason: &str) {
+    let (endpoint, conns) = {
+        let mut st = core.lock();
+        let endpoint = st.share_endpoints.remove(share_id);
+        let conns: Vec<_> =
+            st.share_conns.iter().filter(|(id, _)| id == share_id).map(|(_, conn)| conn.clone()).collect();
+        st.share_conns.retain(|(id, _)| id != share_id);
+        core.cut_share_subs(&mut st, share_id, None, reason);
+        (endpoint, conns)
+    };
+    if let Some((path, task)) = endpoint {
+        task.abort();
+        platform::remove_endpoint(&path);
+    }
+    for conn in conns {
+        cut_conn(core, &conn, reason);
+    }
+    eprintln!("core: share {share_id} endpoint closed: {reason}");
+}
+
+/// Cuts one guest's connections (its token was revoked or expired); the
+/// share and other guests stay up.
+pub fn cut_guest(core: &Arc<Core>, share_id: &str, token_id: &str, reason: &str) {
+    let conns: Vec<_> = {
+        let mut st = core.lock();
+        let conns: Vec<_> = st
+            .share_conns
+            .iter()
+            .filter(|(id, conn)| {
+                id == share_id
+                    && conn
+                        .principal
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .as_ref()
+                        .and_then(|p| p.grant())
+                        .is_some_and(|g| g.token_id == token_id)
+            })
+            .map(|(_, conn)| conn.clone())
+            .collect();
+        core.cut_share_subs(&mut st, share_id, Some(token_id), reason);
+        conns
+    };
+    for conn in conns {
+        cut_conn(core, &conn, reason);
+    }
+}
+
+fn cut_conn(core: &Arc<Core>, conn: &Arc<Conn>, reason: &str) {
+    let note = serde_json::json!({"jsonrpc": "2.0", "method": "share.ended", "params": {"reason": reason}});
+    conn.with(|out| out.control(wire::encode(0, wire::DATA, note.to_string().as_bytes())));
+    core.detach(conn, None);
+    let conn = conn.clone();
+    tokio::spawn(async move {
+        // Let the writer put the reason on the wire before the end.
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        conn.end.notify_one();
+    });
+}
+
+/// Ends shares that are over (expiry on the monotonic clock, or the shared
+/// terminal ended) and cuts guests whose own token expired.
+pub fn sweep_shares(core: &Arc<Core>) {
+    let ended = {
+        let mut st = core.lock();
+        let terminals: std::collections::HashMap<u32, crate::terminals::Terminal> =
+            st.reg.terminals.iter().map(|(id, t)| (*id, t.clone())).collect();
+        st.shares.take_ended(crate::runtime::now_ms(), |id| terminals.get(&id).cloned())
+    };
+    for (share, reason) in ended {
+        close_share(core, &share.id, reason);
+    }
+    // Per-guest token expiry cuts that guest while the share lives on.
+    let stale: Vec<(String, String, String)> = {
+        let st = core.lock();
+        st.share_conns
+            .iter()
+            .filter_map(|(share_id, conn)| {
+                let principal = conn.principal.lock().unwrap_or_else(|p| p.into_inner()).clone()?;
+                let grant = principal.grant()?;
+                let terminals = &st.reg.terminals;
+                st.shares
+                    .validate(grant, crate::runtime::now_ms(), |id| terminals.get(&id).cloned())
+                    .err()
+                    .map(|e| (share_id.clone(), grant.token_id.clone(), e.message))
+            })
+            .collect()
+    };
+    for (share_id, token_id, reason) in stale {
+        // Share-level endings were closed above; this is the token's own.
+        if core.lock().shares.get(&share_id).is_some() {
+            cut_guest(core, &share_id, &token_id, &reason);
+        }
+    }
+    core.lock().share_conns.retain(|(_, conn)| !conn.gone.load(std::sync::atomic::Ordering::SeqCst));
+}
+
+/// A connection starts in plain mode (one JSON-RPC message per line);
+/// a successful `hello` with `framed: true` switches it to frames.
+async fn connection(core: Arc<Core>, read: platform::AsyncRead, write: Writer, endpoint: Endpoint) -> io::Result<()> {
+    connection_as(core, read, write, None, endpoint).await
+}
+
+/// A connection with an authenticated Tailscale caller (None = local),
+/// on the main endpoint or a share endpoint.
 pub(crate) async fn connection_as(
     core: Arc<Core>,
     read: platform::AsyncRead,
     mut write: Writer,
     tailscale: Option<Arc<crate::tailscale::Caller>>,
+    endpoint: Endpoint,
 ) -> io::Result<()> {
     let mut read = BufReader::new(read);
     let mut line = String::new();
     let plain = std::sync::Mutex::new(None);
+    // A share guest's principal, set by token auth at hello and immutable
+    // for the connection's life.
+    let slot = std::sync::Mutex::new(None);
     let mut ahead = Vec::new(); // what came while an exec ran
     loop {
         line.clear();
@@ -231,7 +402,7 @@ pub(crate) async fn connection_as(
         if line.trim().is_empty() {
             continue;
         }
-        let handling = handle(&core, None, None, tailscale.as_deref(), Some(&plain), line.as_bytes());
+        let handling = handle(&core, None, None, tailscale.as_deref(), Some(&plain), &endpoint, &slot, line.as_bytes());
         // An exec ends when its caller goes away.
         let request = serde_json::from_str::<Value>(&line).unwrap_or_default();
         let handled = match request["method"].as_str() {
@@ -277,9 +448,11 @@ pub(crate) async fn connection_as(
             break;
         }
     }
-    // Another core dialing in says who it is in its hello.
+    // Another core dialing in says who it is in its hello. A share guest
+    // never registers as a peer: its principal travels instead.
     let hello: Value = serde_json::from_str(&line).unwrap_or_default();
-    framed_connection(core, None, tailscale, hello["params"].clone(), read, write).await
+    let principal = slot.lock().unwrap_or_else(|p| p.into_inner()).clone();
+    framed_connection(core, None, tailscale, hello["params"].clone(), endpoint, principal, read, write).await
 }
 
 pub(crate) async fn serve_network_peer(
@@ -331,7 +504,8 @@ pub(crate) async fn serve_network_peer(
         peer.verify_incoming_core(&core, &incoming).map_err(io::Error::other)?;
         Some(incoming)
     };
-    let handled = handle(&core, None, None, None, None, line.as_bytes()).await;
+    let slot = std::sync::Mutex::new(None);
+    let handled = handle(&core, None, None, None, None, &Endpoint::Main, &slot, line.as_bytes()).await;
     if let Some(reply) = &handled.reply {
         tx.write_all(format!("{reply}\n").as_bytes()).await?;
     }
@@ -344,7 +518,7 @@ pub(crate) async fn serve_network_peer(
     if let Some(identity) = verified_identity {
         params["core"] = serde_json::to_value(identity)?;
     }
-    framed_connection(core, Some(peer), None, params, read, tx).await
+    framed_connection(core, Some(peer), None, params, Endpoint::Main, None, read, tx).await
 }
 
 async fn framed_connection(
@@ -352,11 +526,19 @@ async fn framed_connection(
     network: Option<&crate::network::Peer>,
     tailscale: Option<Arc<crate::tailscale::Caller>>,
     hello: Value,
+    endpoint: Endpoint,
+    principal: Option<crate::share::Principal>,
     mut read: impl tokio::io::AsyncRead + Unpin,
     write: impl tokio::io::AsyncWrite + Send + Unpin + 'static,
 ) -> io::Result<()> {
     let conn = Arc::new(if network.is_some() { Conn::for_network() } else { Conn::default() });
-    let register = || crate::remote::peer_joined(&core, &conn, &hello);
+    *conn.principal.lock().unwrap_or_else(|p| p.into_inner()) = principal.clone();
+    if let Some(grant) = principal.as_ref().and_then(|p| p.grant()) {
+        core.lock().share_conns.push((grant.share_id.clone(), conn.clone()));
+    }
+    // A share guest is never a peer core, whatever its hello claimed.
+    let register =
+        || principal.as_ref().is_some_and(|p| p.is_guest()) || crate::remote::peer_joined(&core, &conn, &hello);
     if !network.map_or_else(register, |peer| peer.while_trusted(register).unwrap_or(false)) {
         return Ok(());
     }
@@ -364,7 +546,7 @@ async fn framed_connection(
     // It ends when it closes, can't be written to, or stopped reading so long
     // that its replies passed `MAX_CONTROL`.
     let result = tokio::select! {
-        result = read_frames(&core, &conn, &mut read, network, tailscale.as_deref()) => result,
+        result = read_frames(&core, &conn, &mut read, network, tailscale.as_deref(), &endpoint) => result,
         () = crate::network::peer_closed(network) => Ok(()),
         _ = &mut writer => Ok(()),
         () = conn.end.notified() => Ok(()),
@@ -374,6 +556,7 @@ async fn framed_connection(
         }
     };
     core.detach(&conn, None);
+    core.lock().share_conns.retain(|(_, c)| !Arc::ptr_eq(c, &conn));
     crate::remote::conn_gone(&core, &conn);
     crate::remote::peer_left(&core, &conn);
     conn.gone.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -423,7 +606,23 @@ async fn plain_events(core: &Arc<Core>, mut sub: api::PlainSub, mut read: Reader
                 Some(line) => line,
                 None => return Ok(()),
             },
-            _ = tick.tick() => crate::events::heartbeat_line(core.lock().events.seq),
+            _ = tick.tick() => {
+                if let Some(share_id) = &sub.share_id {
+                    let alive = {
+                        let st = core.lock();
+                        st.shares.get(share_id).is_some_and(|share| {
+                            !share.expired()
+                                && sub.token_id.as_ref().is_none_or(|t| {
+                                    share.guests.iter().any(|g| &g.id == t && !g.expired())
+                                })
+                        })
+                    };
+                    if !alive {
+                        return Ok(());
+                    }
+                }
+                crate::events::heartbeat_line(core.lock().events.seq)
+            }
             n = read.read_line(&mut ignored) => {
                 ignored.clear();
                 if n? == 0 { return Ok(()) }
@@ -491,12 +690,20 @@ async fn read_frames(
     read: &mut (impl tokio::io::AsyncRead + Unpin),
     network: Option<&crate::network::Peer>,
     tailscale: Option<&crate::tailscale::Caller>,
+    endpoint: &Endpoint,
 ) -> io::Result<()> {
     let u16_at = |p: &[u8], i: usize| u16::from_le_bytes([p[i], p[i + 1]]);
     let mut inflight = Inflight::default();
     while let Some((channel, kind, payload)) = wire::read_frame(read).await? {
         if network.is_some_and(|peer| !peer.trusted()) {
             break;
+        }
+        let guest = conn.principal.lock().unwrap_or_else(|p| p.into_inner()).as_ref().is_some_and(|p| p.is_guest());
+        // A guest has no relayed streams and never types, answers queries,
+        // resizes, focuses or claims display facts: only CREDIT and CLOSE
+        // may come back on a stream channel.
+        if guest && channel != 0 && !matches!(kind, wire::CREDIT | wire::CLOSE) {
+            continue;
         }
         if channel != 0 && crate::remote::relay_in(core, conn, channel, kind, &payload) {
             continue;
@@ -518,7 +725,7 @@ async fn read_frames(
                     continue;
                 }
                 let pending = crate::api::begin_read(conn, &request);
-                let (core, conn) = (core.clone(), conn.clone());
+                let (core, conn, endpoint) = (core.clone(), conn.clone(), endpoint.clone());
                 let call_peer = network.cloned();
                 let call_tailscale = tailscale.cloned();
                 let lifecycle = matches!(request["method"].as_str(), Some("server.stop" | "server.restart"));
@@ -526,8 +733,17 @@ async fn read_frames(
                     if lifecycle && call_peer.as_ref().is_some_and(|peer| !peer.trusted()) {
                         return;
                     }
-                    let handled =
-                        handle(&core, Some(&conn), call_peer.as_ref(), call_tailscale.as_ref(), None, &payload).await;
+                    let handled = handle(
+                        &core,
+                        Some(&conn),
+                        call_peer.as_ref(),
+                        call_tailscale.as_ref(),
+                        None,
+                        &endpoint,
+                        &conn.principal,
+                        &payload,
+                    )
+                    .await;
                     drop(pending);
                     finish_handled(
                         &core,
@@ -673,6 +889,8 @@ async fn handle(
     peer: Option<&crate::network::Peer>,
     tailscale: Option<&crate::tailscale::Caller>,
     plain: Option<&std::sync::Mutex<Option<api::PlainSub>>>,
+    endpoint: &Endpoint,
+    slot: &std::sync::Mutex<Option<crate::share::Principal>>,
     message: &[u8],
 ) -> Handled {
     let reply = |reply| Handled { reply: Some(reply), framed: false, stop: false };
@@ -684,11 +902,123 @@ async fn handle(
         let err = RpcError::invalid_request("missing method");
         return reply(rpc::response(request["id"].clone(), Err(err)));
     };
-    let call = api::Call { core, conn, peer, tailscale, plain, can_wait: true };
-    let params = crate::remote::from_peer(core, conn, request["params"].clone());
+    let method = method.to_string();
+    let mut params = request["params"].clone();
+
+    // Share endpoint auth and authorization, before any routing: a guest
+    // can never reach a machine route, a peer callback or a mutation.
+    let principal = slot.lock().unwrap_or_else(|p| p.into_inner()).clone();
+    let auth = (|| -> Result<crate::share::Principal, RpcError> {
+        match endpoint {
+            Endpoint::Main => {
+                if params["share_token"].is_string() {
+                    return Err(RpcError::new(
+                        "denied",
+                        "share tokens join the share endpoint, not the main endpoint",
+                        "connect to the share endpoint the host gave you",
+                    ));
+                }
+                Ok(match tailscale {
+                    Some(caller) => crate::access::Principal::TailscalePeer {
+                        peer: caller.peer,
+                        identity: caller.identity.clone(),
+                        via: caller.via.clone(),
+                    },
+                    None => crate::share::Principal::Local,
+                })
+            }
+            Endpoint::Share(share_id) => {
+                if method == "hello" {
+                    if principal.as_ref().is_some_and(|p| p.is_guest()) {
+                        if params["share_token"].is_string() {
+                            return Err(RpcError::new("denied", "already joined this share", ""));
+                        }
+                        return Ok(principal.clone().unwrap());
+                    }
+                    if params["core"].is_object() {
+                        return Err(RpcError::new("denied", "a share guest is not a peer core", ""));
+                    }
+                    // A token is always mandatory to enter a share endpoint.
+                    let Some(token) = params["share_token"].as_str() else {
+                        eprintln!("core: share {share_id} auth denied: no token");
+                        return Err(RpcError::new(
+                            "denied",
+                            "this share endpoint needs a guest token",
+                            "hello with share_token first",
+                        ));
+                    };
+                    let grant = core.lock().shares.authenticate(share_id, token, crate::runtime::now_ms())?;
+                    let guest = crate::share::Principal::ShareGuest { grant };
+                    *slot.lock().unwrap_or_else(|p| p.into_inner()) = Some(guest.clone());
+                    return Ok(guest);
+                }
+                let Some(guest) = principal.clone().filter(|p| p.is_guest()) else {
+                    return Err(RpcError::new(
+                        "denied",
+                        "hello with a guest token first",
+                        "this endpoint is a share; it needs share_token in hello",
+                    ));
+                };
+                let grant = guest.grant().expect("guest grant");
+                {
+                    let st = core.lock();
+                    st.shares.validate(grant, crate::runtime::now_ms(), |id| st.reg.terminals.get(&id).cloned())?;
+                }
+                guest.authorize_method(&method).inspect_err(|_| {
+                    eprintln!("core: share {} guest {:?} denied {method}", grant.share_id, grant.label);
+                })?;
+                // Guest params are rewritten to the share's terms, never
+                // widened by what the guest asked for.
+                if let Some(obj) = params.as_object_mut() {
+                    obj.remove("caller");
+                    match method.as_str() {
+                        "terminal.list" => {
+                            obj.remove("on");
+                            obj.remove("labels");
+                            obj.insert("all".into(), false.into());
+                        }
+                        "events.subscribe" => {
+                            obj.remove("docs");
+                            obj.remove("children_of");
+                            obj.remove("labels");
+                            obj.remove("terminal");
+                        }
+                        "terminal.attach" => {
+                            obj.insert("observe".into(), true.into());
+                            obj.insert("size_control".into(), false.into());
+                            obj.insert("resumed".into(), false.into());
+                            obj.remove("display");
+                        }
+                        _ => {}
+                    }
+                }
+                if matches!(method.as_str(), "terminal.get" | "terminal.read" | "terminal.attach") {
+                    // Another machine's terminal is denied here, before
+                    // routing could forward it; the scope check itself is
+                    // in the handler, on the resolved terminal identity.
+                    if let Some((prefix, _)) = params["terminal"].as_str().and_then(|t| t.split_once('/'))
+                        && prefix != core.info.id
+                        && prefix != core.info.name
+                    {
+                        return Err(crate::share::denied(&method));
+                    }
+                }
+                Ok(guest)
+            }
+        }
+    })();
+    let principal = match auth {
+        Ok(principal) => principal,
+        Err(e) => return reply(rpc::response(request["id"].clone(), Err(e))),
+    };
+    let guest = principal.is_guest();
+
+    let call = api::Call { core, conn, peer, tailscale, plain, can_wait: true, principal };
+    let params = if guest { params } else { crate::remote::from_peer(core, conn, params) };
     let network = conn.is_some_and(|conn| conn.network);
-    let admin_invite = matches!(method, "network.invite.create" | "network.invite.list" | "network.invite.cancel");
-    let route = crate::remote::route(core, method, &params);
+    let admin_invite =
+        matches!(method.as_str(), "network.invite.create" | "network.invite.list" | "network.invite.cancel");
+    let route = if guest { Ok(None) } else { crate::remote::route(core, &method, &params) };
     // Tailscale identity at dispatch: audit every method, authorize
     // before routing/dispatch (full minus admin, this core only).
     let tailscale_denied = tailscale.and_then(|caller| {
@@ -696,22 +1026,17 @@ async fn handle(
             caller.peer,
             Some(&caller.identity),
             "method",
-            &format!("method={method} class={}", crate::tailscale::method_class(method)),
+            &format!("method={method} class={}", crate::tailscale::method_class(&method)),
         );
         let routed = matches!(route, Ok(Some(_)));
         let again_hello = conn.is_some() && method == "hello";
-        let principal = crate::access::Principal::TailscalePeer {
-            peer: caller.peer,
-            identity: caller.identity.clone(),
-            via: caller.via.clone(),
-        };
         let cut_key = crate::access::CutRegistry::key(&caller.identity, None);
         if crate::access::cut_registry().is_cut(&cut_key) {
             Some("this tailscale identity was revoked".to_string())
         } else if again_hello {
             Some("hello is unavailable over a tailscale line".to_string())
         } else {
-            crate::access::authorize(&principal, method, &params, routed).err()
+            crate::access::authorize(&call.principal, &method, &params, routed).err()
         }
     });
     let result = match route {
@@ -733,7 +1058,7 @@ async fn handle(
         {
             Err(RpcError::new("denied", "this method is unavailable over a network line", ""))
         }
-        _ if method == "$/orphaned" => crate::remote::orphaned(core, conn, &params).await,
+        _ if method == "$/orphaned" && !guest => crate::remote::orphaned(core, conn, &params).await,
         Ok(Some((crate::remote::To::Machine(machine), params))) if method == "terminal.attach" => match conn {
             Some(conn) => crate::remote::attach(core, conn, &machine, params).await,
             None => Err(RpcError::new(
@@ -742,10 +1067,19 @@ async fn handle(
                 "send hello with framed: true first, or use `hc attach`",
             )),
         },
-        Ok(Some((to, params))) => crate::remote::forward_to(core, &to, method, params).await,
-        Ok(None) => api::dispatch(&call, method, params).await,
+        Ok(Some((to, params))) => crate::remote::forward_to(core, &to, &method, params).await,
+        Ok(None) => api::dispatch(&call, &method, params).await,
         Err(e) => Err(e),
     };
+    // Guest terminal records are scrubbed to the observer field set.
+    let mut result = result;
+    if guest && let Ok(value) = &mut result {
+        match method.as_str() {
+            "terminal.get" => crate::share::scrub_record(value),
+            "terminal.attach" => crate::share::scrub_record(&mut value["terminal"]),
+            _ => {}
+        }
+    }
     let ok = result.is_ok();
     let framed = ok && method == "hello" && result.as_ref().is_ok_and(|r| r["framed"] == true);
     let stop = ok && (method == "server.stop" || method == "server.restart");
@@ -778,7 +1112,7 @@ mod tests {
             let core = Core::start(alias, api::CoreInfo { id: id.clone(), name: suffix.into() })?;
             servers.push(tokio::spawn(async move {
                 let (read, write) = listener.accept().await?;
-                connection(core, read, write).await
+                connection(core, read, write, Endpoint::Main).await
             }));
         }
         let own = paths("");

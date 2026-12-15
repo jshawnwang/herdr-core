@@ -558,7 +558,8 @@ async fn serve_peer(
             }
         },
     };
-    let _ = crate::server::connection_as(core, read, write, Some(Arc::new(caller))).await;
+    let _ =
+        crate::server::connection_as(core, read, write, Some(Arc::new(caller)), crate::server::Endpoint::Main).await;
 }
 
 #[cfg(test)]

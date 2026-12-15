@@ -33,12 +33,16 @@ pub struct Filter {
     /// A core that dialed in: only what is here. What it hears from us it
     /// passes on, so two machines that added each other would echo forever.
     pub here_only: bool,
+    /// A share guest: only its scope, only lifecycle/status/title/size
+    /// kinds, never documents or machine mirrors.
+    pub share: Option<crate::share::Grant>,
 }
 
 impl Filter {
     /// `record`: a terminal as clients see it (here or on another machine).
     fn matches(&self, record: &Value) -> bool {
-        self.terminal.as_ref().is_none_or(|a| record["address"] == a.as_str())
+        self.share.as_ref().is_none_or(|g| g.scope.includes_record(record))
+            && self.terminal.as_ref().is_none_or(|a| record["address"] == a.as_str())
             && self.children_of.as_ref().is_none_or(|p| record["parent"] == p.as_str())
             && self.labels.iter().all(|(k, v)| record["labels"][k] == v.as_str())
     }
@@ -51,6 +55,9 @@ impl Filter {
     /// Whether this subscriber hears the document event for `name`: the names it
     /// asked for, or every one when it asked for none and selected no terminal.
     fn wants_doc(&self, name: &str) -> bool {
+        if self.share.is_some() {
+            return false;
+        }
         if self.docs.is_empty() {
             return self.all_terminals();
         }
@@ -63,14 +70,14 @@ impl Filter {
     /// Whether a lost document stream concerns it: a document reader (it named
     /// names) or a subscriber that hears everything.
     fn wants_documents(&self) -> bool {
-        !self.docs.is_empty() || self.all_terminals()
+        self.share.is_none() && (!self.docs.is_empty() || self.all_terminals())
     }
 
     /// Whether it wants terminal facts at all. Naming anything narrows, as it does
     /// in every other dimension of this filter, so naming documents and no terminal
     /// asks for documents alone; naming both asks for both.
     fn wants_terminals(&self) -> bool {
-        self.docs.is_empty() || !self.all_terminals()
+        self.share.is_some() || self.docs.is_empty() || !self.all_terminals()
     }
 }
 
@@ -99,6 +106,9 @@ pub enum Sink {
     Plain {
         tx: mpsc::Sender<String>,
         behind: Arc<AtomicBool>,
+        /// The share this plain guest joined, so revoke can cut it.
+        share_id: Option<String>,
+        token_id: Option<String>,
     },
     /// The core's own waits: every event, unbounded (they live for one call).
     Waiter(mpsc::UnboundedSender<Value>),
@@ -120,8 +130,16 @@ impl Core {
             return Vec::new();
         }
         let here = st.reg.terminals.values().map(record);
-        let afar = st.mirrors.values().filter(|_| !filter.here_only).flat_map(|m| m.values().cloned());
-        here.chain(afar).filter(|r| filter.matches(r)).collect()
+        let afar = st
+            .mirrors
+            .values()
+            .filter(|_| !filter.here_only && filter.share.is_none())
+            .flat_map(|m| m.values().cloned());
+        let mut found: Vec<Value> = here.chain(afar).filter(|r| filter.matches(r)).collect();
+        if filter.share.is_some() {
+            found.iter_mut().for_each(crate::share::scrub_record);
+        }
+        found
     }
 
     /// Every terminal the filter matches, with the sequence it is current at.
@@ -196,6 +214,49 @@ impl Core {
         };
         let mut subs = std::mem::take(&mut st.events.subs);
         subs.retain(|sub| {
+            // A share guest hears only its scope and the guest event kinds,
+            // with records scrubbed to the guest field set.
+            if let Some(grant) = &sub.filter.share {
+                let kind = params["type"].as_str().unwrap_or_default();
+                let allowed = match target {
+                    Target::Terminal { record, was } => {
+                        grant.scope.includes_event(kind, record)
+                            || was.is_some_and(|w| grant.scope.includes_event(kind, w))
+                    }
+                    Target::Doc { .. } => false,
+                };
+                if !allowed {
+                    return true;
+                }
+                let mut guest_params = params.clone();
+                if guest_params["data"]["address"].is_string() {
+                    crate::share::scrub_record(&mut guest_params["data"]);
+                }
+                if guest_params["data"]["record"].is_object() {
+                    crate::share::scrub_record(&mut guest_params["data"]["record"]);
+                }
+                let line = notification("event", guest_params);
+                return match &sub.sink {
+                    Sink::Framed { conn, channel } => {
+                        let fresh = || notification("missed", self.snapshot(st, &sub.filter));
+                        conn.with(|out| {
+                            if !out.data_lines(*channel, line.as_bytes()) {
+                                out.data(*channel, fresh().as_bytes());
+                            }
+                        });
+                        true
+                    }
+                    Sink::Plain { tx, behind, .. } => match tx.try_send(line) {
+                        Ok(()) => true,
+                        Err(mpsc::error::TrySendError::Full(_)) => {
+                            behind.store(true, Ordering::SeqCst);
+                            true
+                        }
+                        Err(mpsc::error::TrySendError::Closed(_)) => false,
+                    },
+                    Sink::Waiter(_) => true,
+                };
+            }
             // `record` is `Some` only for a terminal the subscriber newly matches, which
             // is also the only case that carries the record along with the fact.
             let (now, before, added) = match target {
@@ -226,7 +287,7 @@ impl Core {
                     });
                     true
                 }
-                Sink::Plain { tx, behind } => match tx.try_send(line) {
+                Sink::Plain { tx, behind, .. } => match tx.try_send(line) {
                     Ok(()) => true,
                     Err(mpsc::error::TrySendError::Full(_)) => {
                         behind.store(true, Ordering::SeqCst);
@@ -259,7 +320,7 @@ impl Core {
                     });
                     true
                 }
-                Sink::Plain { tx, behind } => match tx.try_send(line) {
+                Sink::Plain { tx, behind, .. } => match tx.try_send(line) {
                     Ok(()) => true,
                     Err(mpsc::error::TrySendError::Full(_)) => {
                         behind.store(true, Ordering::SeqCst);
@@ -271,6 +332,21 @@ impl Core {
             }
         });
         st.events.subs = subs;
+    }
+
+    /// Drops a share's plain guest subscriptions; their connections see the
+    /// channel close and end.
+    pub fn cut_share_subs(&self, st: &mut State, share_id: &str, token_id: Option<&str>, reason: &str) {
+        let line = notification("share.ended", json!({"reason": reason}));
+        st.events.subs.retain(|s| match &s.sink {
+            Sink::Plain { tx, share_id: Some(id), token_id: guest, .. }
+                if id == share_id && token_id.is_none_or(|t| guest.as_deref() == Some(t)) =>
+            {
+                let _ = tx.try_send(line.clone());
+                false
+            }
+            _ => true,
+        });
     }
 
     /// The line a plain subscriber that fell behind gets instead of its backlog.
