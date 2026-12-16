@@ -26,7 +26,10 @@ pub struct TailscaleConfig {
     /// flag or config override exists in the shipped binary.
     pub bind: Option<String>,
     pub port: u16,
-    /// tailscaled LocalAPI socket (macOS path may differ; unverified).
+    /// WhoIs endpoint: tailscaled LocalAPI Unix socket path
+    /// (default; macOS path may differ, unverified), or
+    /// `vsock:2:<port>` for a host WhoIs shim when tailscale is a
+    /// wasm/tsnet host node and no tailscaled runs in the guest.
     pub whois_socket: Option<String>,
     pub allow_users: Vec<String>,
     pub allow_devices: Vec<String>,
@@ -80,13 +83,59 @@ impl Default for TailscaleConfig {
     }
 }
 
+/// Where WhoIs answers come from. Both forms speak the same
+/// LocalAPI HTTP request/response; only the transport differs.
+#[derive(Debug, Clone, PartialEq)]
+pub enum WhoisEndpoint {
+    Unix(PathBuf),
+    /// AF_VSOCK to the host (CID 2 only): the whois source is the
+    /// allowlist's trust root, so it must be the machine hosting
+    /// this guest, never another guest or a network peer. Vsock is
+    /// a local VM channel, not tailnet-reachable.
+    Vsock {
+        cid: u32,
+        port: u32,
+    },
+}
+
+impl WhoisEndpoint {
+    pub fn label(&self) -> String {
+        match self {
+            WhoisEndpoint::Unix(p) => p.display().to_string(),
+            WhoisEndpoint::Vsock { cid, port } => format!("vsock:{cid}:{port}"),
+        }
+    }
+}
+
 impl TailscaleConfig {
-    pub fn whois_socket(&self) -> PathBuf {
-        self.whois_socket
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(DEFAULT_WHOIS_SOCKET))
+    /// Parse `whois_socket`: a Unix path, or `vsock:2:<port>`.
+    /// A malformed `vsock:` value is an error, never a fallback to
+    /// treating it as a path (that would silently deny everyone
+    /// with a confusing missing-socket reason, or worse, connect
+    /// to an unintended file).
+    pub fn whois_endpoint(&self) -> Result<WhoisEndpoint, String> {
+        let Some(raw) = self.whois_socket.as_deref().filter(|s| !s.is_empty()) else {
+            return Ok(WhoisEndpoint::Unix(PathBuf::from(DEFAULT_WHOIS_SOCKET)));
+        };
+        let Some(rest) = raw.strip_prefix("vsock:") else {
+            return Ok(WhoisEndpoint::Unix(PathBuf::from(raw)));
+        };
+        let bad = || format!("whois_socket {raw:?}: use a Unix socket path or \"vsock:2:<port>\" (host WhoIs shim)");
+        let (cid, port) = rest.split_once(':').ok_or_else(bad)?;
+        let num =
+            |s: &str| (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())).then(|| s.parse::<u32>().ok()).flatten();
+        let (Some(cid), Some(port)) = (num(cid), num(port)) else {
+            return Err(bad());
+        };
+        if cid != 2 {
+            return Err(format!(
+                "whois_socket {raw:?}: vsock CID must be 2 (the host); the WhoIs source is the allowlist trust root, so another guest cannot answer it"
+            ));
+        }
+        if !(1..=65535).contains(&port) {
+            return Err(format!("whois_socket {raw:?}: vsock port must be 1-65535"));
+        }
+        Ok(WhoisEndpoint::Vsock { cid, port })
     }
 
     pub fn allowlist_is_empty(&self) -> bool {
@@ -156,6 +205,9 @@ impl TailscaleConfig {
                 "refusing to bind {addr}: not a tailnet address (100.64.0.0/10 or fd7a:115c:a1e0::/48) and not loopback; LAN/public binds would expose shell-equivalent RPC beyond the tailnet — set bind to this machine's tailnet IP (see `tailscale ip -4`)"
             ));
         }
+        // Malformed whois endpoint refuses before the allowlist
+        // staging step, so `enable` never writes it.
+        self.whois_endpoint()?;
         if self.allowlist_is_empty() {
             return Err(
                 "allowlist is empty, refusing to start: add at least one of allow_users / allow_devices / allow_tags / allow_capabilities (`hc tailscale allow user <login>`)"
@@ -525,8 +577,10 @@ async fn serve_peer(
     cfg: Arc<TailscaleConfig>,
 ) {
     use tokio::io::AsyncWriteExt;
-    let socket = cfg.whois_socket();
-    let whois = tokio::task::spawn_blocking(move || crate::platform::tailscale_whois(&socket, peer)).await;
+    // check_serve validated this; a parse error here still denies.
+    let endpoint = cfg.whois_endpoint();
+    let whois =
+        tokio::task::spawn_blocking(move || endpoint.and_then(|e| crate::platform::tailscale_whois(&e, peer))).await;
     let identity = match whois {
         Ok(Ok(body)) => parse_whois(&body),
         Ok(Err(e)) => Err(e),
@@ -722,6 +776,63 @@ mod tests {
         assert_eq!(cleaned.matches("[[tailscale.grants]]").count(), 1);
         let reparsed: crate::config::Config = toml::from_str(&cleaned).unwrap();
         assert_eq!(reparsed.tailscale.as_ref(), Some(&c));
+    }
+
+    #[test]
+    fn whois_endpoint_unix_default_and_vsock() {
+        assert_eq!(cfg("").whois_endpoint().unwrap(), WhoisEndpoint::Unix(PathBuf::from(DEFAULT_WHOIS_SOCKET)));
+        assert_eq!(
+            cfg("[tailscale]\nwhois_socket = \"/run/ts.sock\"\n").whois_endpoint().unwrap(),
+            WhoisEndpoint::Unix(PathBuf::from("/run/ts.sock"))
+        );
+        let vsock = cfg("[tailscale]\nwhois_socket = \"vsock:2:7421\"\n");
+        assert_eq!(vsock.whois_endpoint().unwrap(), WhoisEndpoint::Vsock { cid: 2, port: 7421 });
+        assert_eq!(vsock.whois_endpoint().unwrap().label(), "vsock:2:7421");
+        // Malformed vsock never falls back to a path; non-host CID
+        // and bad ports refuse plainly, and check_serve degrades
+        // (enable writes nothing) instead of serving.
+        for (raw, needle) in [
+            ("vsock:2", "vsock:2:<port>"),
+            ("vsock:2:7421:9", "vsock:2:<port>"),
+            ("vsock:host:7421", "vsock:2:<port>"),
+            ("vsock:2:http", "vsock:2:<port>"),
+            ("vsock:2:-1", "vsock:2:<port>"),
+            ("vsock:0:7421", "CID must be 2"),
+            ("vsock:1:7421", "CID must be 2"),
+            ("vsock:3:7421", "CID must be 2"),
+            ("vsock:2:0", "port must be 1-65535"),
+            ("vsock:2:65536", "port must be 1-65535"),
+        ] {
+            let c = cfg(&format!(
+                "[tailscale]\nenabled = true\nbind = \"100.64.0.1\"\nallow_devices = [\"phone.example.ts.net\"]\nwhois_socket = {raw:?}\n"
+            ));
+            assert!(c.whois_endpoint().unwrap_err().contains(needle), "{raw}");
+            assert!(c.check_serve().unwrap_err().contains(needle), "{raw}");
+            assert!(matches!(status(&c), Status::Degraded(_)), "{raw}");
+        }
+        // Valid vsock serves (allow_devices: a host shim answers
+        // device name only) and round-trips through config edits.
+        let ok = cfg(
+            "[tailscale]\nenabled = true\nbind = \"100.64.0.1\"\nallow_devices = [\"phone.example.ts.net\"]\nwhois_socket = \"vsock:2:7421\"\n",
+        );
+        assert!(ok.check_serve().is_ok());
+        let edited = edit_config_text("# mine\n", &ok);
+        assert!(edited.contains("whois_socket = \"vsock:2:7421\""), "{edited}");
+        let reparsed: crate::config::Config = toml::from_str(&edited).unwrap();
+        assert_eq!(reparsed.tailscale.as_ref(), Some(&ok));
+        assert_eq!(edit_config_text(&edited, &ok), edited);
+    }
+
+    #[test]
+    fn vsock_whois_failure_is_plain_deny() {
+        // No host shim in the test environment: connect must fail
+        // plainly (deny upstream), never hang or fabricate. If a
+        // shim ever answers here, the shape is still checked.
+        let endpoint = WhoisEndpoint::Vsock { cid: 2, port: 7421 };
+        // Ok = a real shim answered; guest leg is the verify.
+        if let Err(e) = crate::platform::tailscale_whois(&endpoint, "100.64.0.2:1234".parse().unwrap()) {
+            assert!(e.contains("whois"), "{e}");
+        }
     }
 
     #[test]

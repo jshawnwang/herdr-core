@@ -1022,22 +1022,45 @@ pub mod console {
     }
 }
 
-/// tailscaled LocalAPI WhoIs over its Unix socket: minimal HTTP/1.1
-/// GET, no SDK. Returns the body on 200; errors deny upstream.
-pub fn tailscale_whois(socket: &Path, peer: std::net::SocketAddr) -> Result<String, String> {
-    use std::io::{Read, Write};
-    let mut stream = std::os::unix::net::UnixStream::connect(socket)
-        .map_err(|e| format!("whois: cannot connect {}: {e}", socket.display()))?;
-    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
-    let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(5)));
+/// WhoIs over tailscaled's LocalAPI Unix socket, or over AF_VSOCK
+/// to a host shim (`whois_socket = "vsock:2:<port>"`) when
+/// tailscale is a wasm/tsnet host node with no tailscaled in the
+/// guest. Same minimal HTTP/1.1 GET either way, no SDK. Returns
+/// the body on 200; errors deny upstream.
+pub fn tailscale_whois(
+    endpoint: &crate::tailscale::WhoisEndpoint,
+    peer: std::net::SocketAddr,
+) -> Result<String, String> {
+    use crate::tailscale::WhoisEndpoint;
+    match endpoint {
+        WhoisEndpoint::Unix(socket) => {
+            let stream = std::os::unix::net::UnixStream::connect(socket)
+                .map_err(|e| format!("whois: cannot connect {}: {e}", socket.display()))?;
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+            let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(5)));
+            whois_exchange(stream, peer)
+        }
+        WhoisEndpoint::Vsock { cid, port } => whois_exchange(vsock_connect(*cid, *port)?, peer),
+    }
+}
+
+fn whois_exchange<S: Read + Write>(mut stream: S, peer: std::net::SocketAddr) -> Result<String, String> {
     // LocalAPI requires this Host value; it is not a real hostname.
     let request = format!(
         "GET {} HTTP/1.1\r\nHost: local-tailscaled.sock\r\nConnection: close\r\n\r\n",
         crate::tailscale::whois_request_target(peer)
     );
     stream.write_all(request.as_bytes()).map_err(|e| format!("whois: write failed: {e}"))?;
+    // Bounded: a whois answer is a small JSON identity; anything
+    // larger is not one, and must not buffer without limit.
     let mut raw = String::new();
-    stream.read_to_string(&mut raw).map_err(|e| format!("whois: read failed: {e}"))?;
+    Read::by_ref(&mut stream)
+        .take(64 * 1024 + 1)
+        .read_to_string(&mut raw)
+        .map_err(|e| format!("whois: read failed: {e}"))?;
+    if raw.len() > 64 * 1024 {
+        return Err("whois: LocalAPI response too large".into());
+    }
     let (head, body) = raw.split_once("\r\n\r\n").ok_or("whois: malformed LocalAPI response")?;
     let status = head.lines().next().unwrap_or("");
     if !status.contains(" 200") {
@@ -1047,6 +1070,81 @@ pub fn tailscale_whois(socket: &Path, peer: std::net::SocketAddr) -> Result<Stri
         return Err("whois: chunked LocalAPI response not supported".into());
     }
     Ok(body.to_string())
+}
+
+/// AF_VSOCK stream to the host shim. Linux only; elsewhere a plain
+/// unavailable error (the listener denies, fail closed).
+#[cfg(target_os = "linux")]
+fn vsock_connect(cid: u32, port: u32) -> Result<File, String> {
+    let fd = unsafe { libc::socket(libc::AF_VSOCK, libc::SOCK_STREAM, 0) };
+    if fd < 0 {
+        return Err(format!("whois: cannot open vsock: {}", io::Error::last_os_error()));
+    }
+    let file = unsafe { File::from_raw_fd(fd) };
+    let timeout = libc::timeval { tv_sec: 5, tv_usec: 0 };
+    for opt in [libc::SO_RCVTIMEO, libc::SO_SNDTIMEO] {
+        unsafe {
+            libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                opt,
+                &timeout as *const libc::timeval as *const libc::c_void,
+                std::mem::size_of::<libc::timeval>() as libc::socklen_t,
+            );
+        }
+    }
+    let addr = libc::sockaddr_vm {
+        svm_family: libc::AF_VSOCK as libc::sa_family_t,
+        svm_reserved1: 0,
+        svm_port: port,
+        svm_cid: cid,
+        svm_zero: [0; 4],
+    };
+    // Bounded connect: SO_SNDTIMEO does not cover connect(), and a
+    // wedged host must deny, not park a blocking thread forever.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) };
+    let rc = unsafe {
+        libc::connect(
+            fd,
+            &addr as *const libc::sockaddr_vm as *const libc::sockaddr,
+            std::mem::size_of::<libc::sockaddr_vm>() as libc::socklen_t,
+        )
+    };
+    if rc != 0 {
+        let err = io::Error::last_os_error();
+        if err.kind() != io::ErrorKind::WouldBlock {
+            return Err(format!("whois: cannot connect vsock:{cid}:{port}: {err}"));
+        }
+        let mut pfd = libc::pollfd { fd, events: libc::POLLOUT, revents: 0 };
+        if unsafe { libc::poll(&mut pfd, 1, 5000) } <= 0 {
+            return Err(format!("whois: cannot connect vsock:{cid}:{port}: timed out"));
+        }
+        let mut so_error: libc::c_int = 0;
+        let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        unsafe {
+            libc::getsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_ERROR,
+                &mut so_error as *mut libc::c_int as *mut libc::c_void,
+                &mut len,
+            );
+        }
+        if so_error != 0 {
+            return Err(format!(
+                "whois: cannot connect vsock:{cid}:{port}: {}",
+                io::Error::from_raw_os_error(so_error)
+            ));
+        }
+    }
+    unsafe { libc::fcntl(fd, libc::F_SETFL, flags) };
+    Ok(file)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn vsock_connect(cid: u32, port: u32) -> Result<File, String> {
+    Err(format!("whois: vsock:{cid}:{port} not supported on this platform"))
 }
 
 pub fn tailscale_split(stream: tokio::net::TcpStream) -> (AsyncRead, AsyncWrite) {

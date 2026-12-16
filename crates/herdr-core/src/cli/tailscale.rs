@@ -52,7 +52,14 @@ fn describe(cfg: &TailscaleConfig) -> (Value, String) {
         Status::Degraded(r) => ("degraded", Some(r), None, Vec::new()),
         Status::Configured(a, w) => ("configured", None, Some(a.to_string()), w),
     };
-    let whois = cfg.whois_socket();
+    let whois = cfg.whois_endpoint();
+    let (whois_label, whois_present) = match &whois {
+        Ok(crate::tailscale::WhoisEndpoint::Unix(p)) => (p.display().to_string(), json!(p.exists())),
+        // No filesystem probe for vsock; presence is unknown until
+        // a connection actually asks.
+        Ok(e) => (e.label(), Value::Null),
+        Err(_) => (cfg.whois_socket.clone().unwrap_or_default(), json!(false)),
+    };
     let json = json!({
         "state": state, "reason": reason, "bind": addr, "port": cfg.port,
         // Config state only: a running core may or may not be
@@ -60,8 +67,8 @@ fn describe(cfg: &TailscaleConfig) -> (Value, String) {
         "listening": "unknown",
         "allow_users": cfg.allow_users, "allow_devices": cfg.allow_devices,
         "allow_tags": cfg.allow_tags, "allow_capabilities": cfg.allow_capabilities,
-        "whois_socket": whois.display().to_string(),
-        "whois_socket_present": whois.exists(),
+        "whois_socket": whois_label,
+        "whois_socket_present": whois_present,
         "warnings": warnings,
         "apply": "restart the core to apply config changes",
     });
