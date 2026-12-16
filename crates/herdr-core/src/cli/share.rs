@@ -19,6 +19,12 @@ pub(super) enum ShareCmd {
         /// The share id, or an unambiguous prefix.
         id: String,
     },
+    /// Join a LAN share from its invite: verifies the certificate
+    /// fingerprint, then shows the grant and the shared terminal.
+    Join {
+        /// The hc-share://… invite the host gave you (a secret).
+        invite: String,
+    },
     /// Extend a live share's expiry (before it expires; expired is dead).
     Extend {
         /// The share id, or an unambiguous prefix.
@@ -43,6 +49,14 @@ pub(super) struct ShareCreateArgs {
     /// Label for the guest token, named in audit.
     #[arg(long, default_value = "guest")]
     pub label: String,
+    /// Also open a LAN TLS listener and print a one-time invite + QR.
+    /// Same LAN/VLAN/VPN only; no NAT traversal.
+    #[arg(long)]
+    pub lan: bool,
+    /// Interface IP for the LAN listener (default: a private LAN IPv4
+    /// address of this host; never 0.0.0.0).
+    #[arg(long)]
+    pub bind: Option<String>,
 }
 
 /// "15m" / "1h" / "8h" / "7d" / plain seconds / "until-stopped" (0).
@@ -86,13 +100,18 @@ fn describe_share(share: &Value) -> String {
         .flatten()
         .map(|g| format!("{}({})", g["label"].as_str().unwrap_or("?"), g["id"].as_str().unwrap_or("?")))
         .collect();
+    let lan = match share["lan"]["addr"].as_str() {
+        Some(addr) => format!("  lan {addr}"),
+        None => String::new(),
+    };
     format!(
-        "{}  one {}  {}  {}  endpoint {}  guests {}",
+        "{}  one {}  {}  {}  endpoint {}{}  guests {}",
         share["id"].as_str().unwrap_or("?"),
         share["terminal"].as_str().unwrap_or("?"),
         share["mode"].as_str().unwrap_or("?"),
         remaining(share),
         share["endpoint"].as_str().unwrap_or("?"),
+        lan,
         if guests.is_empty() { "-".into() } else { guests.join(",") }
     )
 }
@@ -107,14 +126,26 @@ pub(super) fn share(action: ShareCmd, call: impl Fn(&str, Value) -> Result<Value
                     "mode": args.mode,
                     "ttl_seconds": duration_seconds(&args.ttl)?,
                     "label": args.label,
+                    "lan": args.lan,
+                    "bind": args.bind,
                 }),
             )?;
-            let human = format!(
+            let mut human = format!(
                 "{}\ntoken for {} (shown once): {}",
                 describe_share(&r["share"]),
                 r["label"].as_str().unwrap_or("guest"),
                 r["token"].as_str().unwrap_or("?")
             );
+            if let Some(invite) = r["invite"].as_str() {
+                human.push_str(&format!(
+                    "\ninvite for {} (secret, shown once; same LAN/VLAN/VPN only): {invite}",
+                    r["label"].as_str().unwrap_or("guest")
+                ));
+                if let Some(qr) = render_qr(invite) {
+                    human.push('\n');
+                    human.push_str(&qr.text);
+                }
+            }
             Out { json: r, human }
         }
         ShareCmd::Ls => {
@@ -126,6 +157,34 @@ pub(super) fn share(action: ShareCmd, call: impl Fn(&str, Value) -> Result<Value
             let r = call("share.revoke", json!({"id": id}))?;
             let human = format!("revoked {}", describe_share(&r["revoked"]));
             Out { json: r, human }
+        }
+        ShareCmd::Join { invite } => {
+            // Client-side only: no local core is involved. The token is
+            // sent inside TLS, after the invite fingerprint verifies.
+            let parsed = crate::share_lan::parse_invite(&invite)?;
+            let joined = crate::share_lan::join(&parsed)?;
+            let grant = &joined.hello["share"];
+            let rows: Vec<String> = joined.terminals["terminals"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|t| {
+                    format!(
+                        "{}  {}  {}",
+                        t["address"].as_str().unwrap_or("?"),
+                        t["state"].as_str().unwrap_or("?"),
+                        t["title"].as_str().unwrap_or("")
+                    )
+                })
+                .collect();
+            let human = format!(
+                "joined share {} ({} mode, terminal {})\n{}",
+                grant["id"].as_str().unwrap_or("?"),
+                grant["mode"].as_str().unwrap_or("?"),
+                grant["terminal"].as_str().unwrap_or("?"),
+                if rows.is_empty() { "no terminals visible".into() } else { rows.join("\n") }
+            );
+            Out { json: json!({"hello": joined.hello, "terminals": joined.terminals}), human }
         }
         ShareCmd::Extend { id, by } => {
             let r = call("share.extend", json!({"id": id, "by_seconds": duration_seconds(&by)?}))?;
