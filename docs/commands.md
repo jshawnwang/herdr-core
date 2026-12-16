@@ -43,6 +43,9 @@ Machines
 Sharing
   share create <t>            observe-only endpoint for a guest with a token
                               (--mode view|pointer, --ttl 15m|1h|8h|until-stopped)
+                              --lan [--bind <ip>] also opens a LAN TLS listener
+                              and prints a one-time invite + QR (secret)
+  share join <invite>         join a LAN share: verify fingerprint, show grant
   share ls                    live shares, guests and time left
   share extend <id> [--by 1h] keep a live share going (expired is dead)
   share revoke <id>           close the endpoint, cut its guests
@@ -638,6 +641,7 @@ Commands:
   create  Share one terminal observe-only: prints the endpoint and the guest token (shown once)
   ls      List live shares, their guests and time left
   revoke  Revoke a share: its endpoint closes and its guests are cut. Other shares are uninterrupted
+  join    Join a LAN share from its invite: verifies the certificate fingerprint, then shows the grant and the shared terminal
   extend  Extend a live share's expiry (before it expires; expired is dead)
   help    Print this message or the help of the given subcommand(s)
 
@@ -661,6 +665,8 @@ Options:
       --mode <MODE>    view (default) or pointer [default: view]
       --ttl <TTL>      How long the share lives: 15m, 1h (default), 8h, 7d, or plain seconds. "until-stopped" is no expiry, an explicit choice [default: 1h]
       --label <LABEL>  Label for the guest token, named in audit [default: guest]
+      --lan            Also open a LAN TLS listener and print a one-time invite + QR. Same LAN/VLAN/VPN only; no NAT traversal
+      --bind <BIND>    Interface IP for the LAN listener (default: a private LAN IPv4 address of this host; never 0.0.0.0)
   -h, --help           Print help
 ```
 
@@ -678,6 +684,21 @@ Options:
       --by <BY>  How much longer: 15m, 1h, 8h, 7d, or plain seconds [default: 1h]
       --json     JSON output even in a terminal
   -h, --help     Print help
+```
+
+## hc share join
+
+```text
+Join a LAN share from its invite: verifies the certificate fingerprint, then shows the grant and the shared terminal
+
+Usage: hc share join [OPTIONS] <INVITE>
+
+Arguments:
+  <INVITE>  The hc-share://… invite the host gave you (a secret)
+
+Options:
+      --json  JSON output even in a terminal
+  -h, --help  Print help
 ```
 
 ## hc share ls
