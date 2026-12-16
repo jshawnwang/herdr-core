@@ -575,6 +575,16 @@ mod tests {
         std::fs::remove_dir_all(&runtime).unwrap();
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_vsock_connect_in_progress_waits_for_completion() {
+        // Nonblocking AF_VSOCK connect in the unkernel guest answers
+        // EINPROGRESS (115), not EAGAIN: both mean poll, not deny.
+        assert!(connect_pending(&io::Error::from_raw_os_error(libc::EINPROGRESS)));
+        assert!(connect_pending(&io::Error::from_raw_os_error(libc::EAGAIN)));
+        assert!(!connect_pending(&io::Error::from_raw_os_error(libc::ECONNREFUSED)));
+    }
+
     #[test]
     fn a_wayland_socket_must_accept_connections() {
         let runtime = dir("wayland");
@@ -1072,6 +1082,14 @@ fn whois_exchange<S: Read + Write>(mut stream: S, peer: std::net::SocketAddr) ->
     Ok(body.to_string())
 }
 
+/// Whether a nonblocking connect is still completing: poll for
+/// POLLOUT and read SO_ERROR. AF_VSOCK answers EINPROGRESS where
+/// TCP answers EAGAIN; both are pending, not failures.
+#[cfg(target_os = "linux")]
+fn connect_pending(err: &io::Error) -> bool {
+    matches!(err.raw_os_error(), Some(libc::EINPROGRESS) | Some(libc::EAGAIN))
+}
+
 /// AF_VSOCK stream to the host shim. Linux only; elsewhere a plain
 /// unavailable error (the listener denies, fail closed).
 #[cfg(target_os = "linux")]
@@ -1113,7 +1131,7 @@ fn vsock_connect(cid: u32, port: u32) -> Result<File, String> {
     };
     if rc != 0 {
         let err = io::Error::last_os_error();
-        if err.kind() != io::ErrorKind::WouldBlock {
+        if !connect_pending(&err) {
             return Err(format!("whois: cannot connect vsock:{cid}:{port}: {err}"));
         }
         let mut pfd = libc::pollfd { fd, events: libc::POLLOUT, revents: 0 };
