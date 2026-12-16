@@ -1053,3 +1053,8 @@ pub fn tailscale_split(stream: tokio::net::TcpStream) -> (AsyncRead, AsyncWrite)
     let (r, w) = stream.into_split();
     (AsyncRead::Tcp(r), AsyncWrite::Tcp(w))
 }
+
+pub fn tls_split(stream: tokio_rustls::server::TlsStream<tokio::net::TcpStream>) -> (AsyncRead, AsyncWrite) {
+    let (r, w) = tokio::io::split(stream);
+    (AsyncRead::Tls(r), AsyncWrite::Tls(w))
+}

@@ -140,6 +140,7 @@ pub fn listen(path: &Path) -> io::Result<Listener> {
 pub enum AsyncRead {
     Unix(tokio::net::unix::OwnedReadHalf),
     Tcp(tokio::net::tcp::OwnedReadHalf),
+    Tls(tokio::io::ReadHalf<tokio_rustls::server::TlsStream<tokio::net::TcpStream>>),
 }
 
 impl tokio::io::AsyncRead for AsyncRead {
@@ -151,6 +152,7 @@ impl tokio::io::AsyncRead for AsyncRead {
         match self.get_mut() {
             Self::Unix(s) => std::pin::Pin::new(s).poll_read(cx, buf),
             Self::Tcp(s) => std::pin::Pin::new(s).poll_read(cx, buf),
+            Self::Tls(s) => std::pin::Pin::new(s).poll_read(cx, buf),
         }
     }
 }
@@ -158,6 +160,7 @@ impl tokio::io::AsyncRead for AsyncRead {
 pub enum AsyncWrite {
     Unix(tokio::net::unix::OwnedWriteHalf),
     Tcp(tokio::net::tcp::OwnedWriteHalf),
+    Tls(tokio::io::WriteHalf<tokio_rustls::server::TlsStream<tokio::net::TcpStream>>),
 }
 
 impl tokio::io::AsyncWrite for AsyncWrite {
@@ -169,6 +172,7 @@ impl tokio::io::AsyncWrite for AsyncWrite {
         match self.get_mut() {
             Self::Unix(s) => std::pin::Pin::new(s).poll_write(cx, buf),
             Self::Tcp(s) => std::pin::Pin::new(s).poll_write(cx, buf),
+            Self::Tls(s) => std::pin::Pin::new(s).poll_write(cx, buf),
         }
     }
 
@@ -176,6 +180,7 @@ impl tokio::io::AsyncWrite for AsyncWrite {
         match self.get_mut() {
             Self::Unix(s) => std::pin::Pin::new(s).poll_flush(cx),
             Self::Tcp(s) => std::pin::Pin::new(s).poll_flush(cx),
+            Self::Tls(s) => std::pin::Pin::new(s).poll_flush(cx),
         }
     }
 
@@ -186,6 +191,7 @@ impl tokio::io::AsyncWrite for AsyncWrite {
         match self.get_mut() {
             Self::Unix(s) => std::pin::Pin::new(s).poll_shutdown(cx),
             Self::Tcp(s) => std::pin::Pin::new(s).poll_shutdown(cx),
+            Self::Tls(s) => std::pin::Pin::new(s).poll_shutdown(cx),
         }
     }
 }

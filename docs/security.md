@@ -41,7 +41,14 @@ by default, and the guest connection is default-deny (filtered list/events,
 forced observe, no send/create/kill/files/machines). This does not change
 the main endpoint: it stays all-or-nothing as described above, and share
 tokens are refused there. Shares are in memory only and end on core
-restart, revoke, expiry or the shared terminal ending.
+restart, revoke, expiry or the shared terminal ending. With
+`hc share create --lan`, the share also gets a TLS listener on one
+chosen interface IP (ephemeral port, never 0.0.0.0 by default) with a
+per-share self-signed certificate; the one-time invite pins the
+certificate fingerprint and carries the token, which the guest sends
+only inside TLS after the fingerprint verifies. Plain LAN TCP with a
+bearer token is not offered. Same LAN/VLAN/VPN only: no NAT traversal,
+no discovery; the listener closes with the share.
 
 ## Sessions
 
