@@ -124,6 +124,9 @@ pub struct State {
     pub shares: crate::share::Shares,
     /// Each share's endpoint: its socket path and accept task.
     pub share_endpoints: HashMap<String, (PathBuf, tokio::task::AbortHandle)>,
+    /// Each LAN share's TLS listener: its address, certificate
+    /// fingerprint and accept task. Closes with the share.
+    pub share_lan: HashMap<String, (std::net::SocketAddr, [u8; 32], tokio::task::AbortHandle)>,
     /// Framed guest connections by share id, so revoke/expiry can cut them.
     pub share_conns: Vec<(String, Arc<crate::wire::Conn>)>,
 }

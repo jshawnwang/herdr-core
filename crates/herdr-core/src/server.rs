@@ -152,6 +152,9 @@ pub fn serve() -> io::Result<()> {
             task.abort();
             platform::remove_endpoint(&path);
         }
+        for (_, (_, _, task)) in core.lock().share_lan.drain() {
+            task.abort();
+        }
         finish(&core).await
     })
 }
@@ -266,22 +269,92 @@ pub fn spawn_share_endpoint(core: Arc<Core>, share_id: &str) -> io::Result<()> {
     Ok(())
 }
 
+/// Starts a share's LAN TLS listener (slice 1b): one listener, one
+/// self-signed certificate and one invite per share, bound to the chosen
+/// interface IP on an ephemeral port. Connections land on the same
+/// `Endpoint::Share` dispatch as the local socket, so enforcement,
+/// token auth (rate-limited, audited) and lifecycle are identical;
+/// only the transport differs. Returns the bound address and the
+/// certificate fingerprint for the invite.
+pub fn spawn_share_lan(
+    core: Arc<Core>,
+    share_id: &str,
+    bind: std::net::IpAddr,
+) -> io::Result<(std::net::SocketAddr, [u8; 32])> {
+    let (config, fingerprint) = crate::share_lan::server_config(bind)?;
+    // Bind synchronously so a bad address fails the create, not a task.
+    let bound = std::net::TcpListener::bind((bind, 0))?;
+    bound.set_nonblocking(true)?;
+    let addr = bound.local_addr()?;
+    let acceptor = tokio_rustls::TlsAcceptor::from(config);
+    let id = share_id.to_string();
+    let accept_core = core.clone();
+    let task = tokio::spawn(async move {
+        let listener = match tokio::net::TcpListener::from_std(bound) {
+            Ok(listener) => listener,
+            Err(err) => {
+                eprintln!("core: share {id} LAN listener failed: {err}");
+                return;
+            }
+        };
+        loop {
+            match listener.accept().await {
+                Ok((stream, peer)) => {
+                    let acceptor = acceptor.clone();
+                    let conn_core = accept_core.clone();
+                    let conn_id = id.clone();
+                    tokio::spawn(async move {
+                        // A plaintext probe or a wrong-fingerprint guest
+                        // dies here, in the handshake, having learned
+                        // nothing and sent no token. Audit the source,
+                        // never any secret.
+                        match tokio::time::timeout(std::time::Duration::from_secs(10), acceptor.accept(stream)).await {
+                            Ok(Ok(tls)) => {
+                                eprintln!("core: share {conn_id} LAN connection from {peer}");
+                                let (read, write) = platform::tls_split(tls);
+                                let _ = connection(conn_core, read, write, Endpoint::Share(conn_id)).await;
+                            }
+                            Ok(Err(err)) => {
+                                eprintln!("core: share {conn_id} LAN TLS handshake from {peer} failed: {err}");
+                            }
+                            Err(_) => {
+                                eprintln!("core: share {conn_id} LAN TLS handshake from {peer} timed out");
+                            }
+                        }
+                    });
+                }
+                Err(err) => {
+                    eprintln!("core: share {id} LAN accept failed: {err}");
+                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                }
+            }
+        }
+    });
+    core.lock().share_lan.insert(share_id.to_string(), (addr, fingerprint, task.abort_handle()));
+    eprintln!("core: share {share_id} LAN TLS listening on {addr}");
+    Ok((addr, fingerprint))
+}
+
 /// Closes a share's endpoint and cuts its guests, with the honest reason
 /// (host revoke, expiry and pane-exit stay distinct in guest message and
 /// audit). New joins are refused because the listener is gone.
 pub fn close_share(core: &Arc<Core>, share_id: &str, reason: &str) {
-    let (endpoint, conns) = {
+    let (endpoint, lan, conns) = {
         let mut st = core.lock();
         let endpoint = st.share_endpoints.remove(share_id);
+        let lan = st.share_lan.remove(share_id);
         let conns: Vec<_> =
             st.share_conns.iter().filter(|(id, _)| id == share_id).map(|(_, conn)| conn.clone()).collect();
         st.share_conns.retain(|(id, _)| id != share_id);
         core.cut_share_subs(&mut st, share_id, None, reason);
-        (endpoint, conns)
+        (endpoint, lan, conns)
     };
     if let Some((path, task)) = endpoint {
         task.abort();
         platform::remove_endpoint(&path);
+    }
+    if let Some((_, _, task)) = lan {
+        task.abort();
     }
     for conn in conns {
         cut_conn(core, &conn, reason);

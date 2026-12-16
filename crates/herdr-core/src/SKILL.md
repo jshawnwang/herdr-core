@@ -120,6 +120,8 @@ peers.
 
 ```sh
 hc share create t7 --mode view --ttl 1h --label alice  # prints endpoint + guest token once
+hc share create t7 --lan --label alice                 # + LAN TLS listener, one-time invite + QR
+hc share join 'hc-share://192.168.1.20:51234/<id>?fp=<fingerprint>&token=<token>'
 hc share ls                                            # live shares, guests, time left
 hc share extend <id> --by 1h                           # only before expiry
 hc share revoke <id>                                   # endpoint closes, guests cut
@@ -129,6 +131,16 @@ Many shares can run at once (different panes to different people, or the
 same pane to several guests); each is isolated with its own token, mode
 and expiry. The guest joins the share endpoint with the token and can
 only observe that one terminal. Treat the token like a password.
+
+`--lan` adds a TLS listener on one chosen interface IP (never 0.0.0.0 by
+default; `--bind <ip>` names it) with its own self-signed certificate.
+The printed invite carries the certificate fingerprint and the token:
+the guest verifies the fingerprint before the token is sent, so a LAN
+man-in-the-middle gets nothing. The invite is a secret shown once and
+never listed. Same LAN/VLAN/VPN only — no NAT traversal, no discovery;
+AP client isolation may block it, a host IP change makes the invite
+stale, and the firewall may prompt. Revoke/expiry/pane-exit closes the
+listener and cuts its guests, like the local endpoint.
 
 ## Clean up and stay safe
 

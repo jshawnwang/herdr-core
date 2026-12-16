@@ -1114,14 +1114,23 @@ fn require_share_host(core: Ctx<'_>) -> Result<(), RpcError> {
 }
 
 fn share_info(core: &Core, share: &crate::share::Share) -> ShareInfo {
-    let endpoint =
-        core.lock().share_endpoints.get(&share.id).map(|(path, _)| path.display().to_string()).unwrap_or_default();
+    let (endpoint, lan) = {
+        let st = core.lock();
+        let endpoint =
+            st.share_endpoints.get(&share.id).map(|(path, _)| path.display().to_string()).unwrap_or_default();
+        let lan = st.share_lan.get(&share.id).map(|(addr, fingerprint, _)| ShareLanInfo {
+            addr: addr.to_string(),
+            fingerprint: crate::share_lan::fingerprint_hex(fingerprint),
+        });
+        (endpoint, lan)
+    };
     ShareInfo {
         id: share.id.clone(),
         scope: share.scope.as_str().into(),
         terminal: share.scope.terminal_address().map(String::from),
         mode: share.mode.as_str().into(),
         endpoint,
+        lan,
         created_ms: share.created_ms,
         expires_ms: share.expires_ms,
         remaining_ms: share.remaining_ms(),
@@ -1179,6 +1188,35 @@ async fn share_create(core: Ctx<'_>, p: ShareCreateParams) -> Result<ShareCreate
     if label.is_empty() || label.len() > 64 || label.chars().any(char::is_control) {
         return Err(RpcError::invalid_params("label must be 1-64 printable characters"));
     }
+    // LAN is opt-in per share and binds one chosen interface IP, never
+    // 0.0.0.0 by default. Resolve it before creating anything, so a bad
+    // bind leaves no share behind.
+    let lan_bind = if p.lan == Some(true) {
+        let bind = match &p.bind {
+            Some(text) => text.parse::<std::net::IpAddr>().map_err(|_| {
+                RpcError::invalid_params(format!("bind must be an IP address, not {text:?}"))
+                    .with_hint("hc share create <t> --lan --bind 192.168.1.20")
+            })?,
+            None => crate::share_lan::pick_lan_ip().await.ok_or_else(|| {
+                RpcError::new(
+                    "unavailable",
+                    "no private LAN IPv4 address found to bind",
+                    "name one explicitly: hc share create <t> --lan --bind <ip>",
+                )
+            })?,
+        };
+        if bind.is_unspecified() {
+            return Err(RpcError::invalid_params(
+                "bind must name one interface IP, not 0.0.0.0/:: (a share listener serves one network)",
+            ));
+        }
+        Some(bind)
+    } else {
+        if p.bind.is_some() {
+            return Err(RpcError::invalid_params("bind only applies with lan"));
+        }
+        None
+    };
     let (share, guest, token) = {
         let mut st = core.lock();
         st.shares.create(scope, mode, ttl(p.ttl_seconds, Some(3600))?, label, now_ms())
@@ -1188,6 +1226,21 @@ async fn share_create(core: Ctx<'_>, p: ShareCreateParams) -> Result<ShareCreate
         core.lock().shares.remove(&share.id);
         return Err(RpcError::new("unavailable", format!("share endpoint could not listen: {e}"), ""));
     }
+    let invite = match lan_bind {
+        Some(bind) => match crate::server::spawn_share_lan(core.core.clone(), &share.id, bind) {
+            Ok((addr, fingerprint)) => Some(crate::share_lan::invite_string(addr, &share.id, &fingerprint, &token)),
+            Err(e) => {
+                crate::server::close_share(core.core, &share.id, "share LAN listener could not start");
+                core.lock().shares.remove(&share.id);
+                return Err(RpcError::new(
+                    "unavailable",
+                    format!("share LAN listener could not listen on {bind}: {e}"),
+                    "",
+                ));
+            }
+        },
+        None => None,
+    };
     eprintln!(
         "core: share {} created scope={} mode={} terminal={} expires_ms={:?}",
         share.id,
@@ -1196,7 +1249,7 @@ async fn share_create(core: Ctx<'_>, p: ShareCreateParams) -> Result<ShareCreate
         share.scope.terminal_address().unwrap_or("-"),
         share.expires_ms
     );
-    Ok(ShareCreateResult { share: share_info(core, &share), token_id: guest.id, label: guest.label, token })
+    Ok(ShareCreateResult { share: share_info(core, &share), token_id: guest.id, label: guest.label, token, invite })
 }
 
 async fn share_list(core: Ctx<'_>, _: Empty) -> Result<ShareListResult, RpcError> {

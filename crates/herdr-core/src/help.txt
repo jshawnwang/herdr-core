@@ -33,6 +33,9 @@ Machines
 Sharing
   share create <t>            observe-only endpoint for a guest with a token
                               (--mode view|pointer, --ttl 15m|1h|8h|until-stopped)
+                              --lan [--bind <ip>] also opens a LAN TLS listener
+                              and prints a one-time invite + QR (secret)
+  share join <invite>         join a LAN share: verify fingerprint, show grant
   share ls                    live shares, guests and time left
   share extend <id> [--by 1h] keep a live share going (expired is dead)
   share revoke <id>           close the endpoint, cut its guests

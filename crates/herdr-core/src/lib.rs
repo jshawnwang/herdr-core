@@ -31,6 +31,7 @@ pub mod rpc;
 pub mod runtime;
 pub mod server;
 pub mod share;
+pub mod share_lan;
 pub mod status;
 pub mod stitch;
 pub mod sweep;
