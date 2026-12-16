@@ -1661,6 +1661,13 @@
       },
       "ShareCreateResult": {
         "properties": {
+          "invite": {
+            "description": "LAN only: the one-time invite (`hc-share://…`, carries the token\nand certificate fingerprint). A secret, shown once, never listed.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "label": {
             "type": "string"
           },
@@ -1832,6 +1839,17 @@
             "minimum": 0,
             "type": "integer"
           },
+          "lan": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ShareLanInfo"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The LAN TLS listener, when the share was created with `lan`."
+          },
           "mode": {
             "description": "\"view\" or \"pointer\".",
             "type": "string"
@@ -1865,6 +1883,24 @@
           "created_ms",
           "joins",
           "guests"
+        ],
+        "type": "object"
+      },
+      "ShareLanInfo": {
+        "description": "A share's LAN TLS listener as the host sees it. Never the invite or\ntoken: the fingerprint is public, the invite is a secret shown once.",
+        "properties": {
+          "addr": {
+            "description": "Bound `ip:port` (ephemeral port, chosen interface IP).",
+            "type": "string"
+          },
+          "fingerprint": {
+            "description": "SHA-256 hex of the share's self-signed certificate, pinned by\nthe guest from the invite.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "addr",
+          "fingerprint"
         ],
         "type": "object"
       },
@@ -6100,6 +6136,18 @@
       "paramStructure": "by-name",
       "params": [
         {
+          "description": "Interface IP for the LAN listener. Default: a private LAN IPv4\naddress of this host (never 0.0.0.0). Only with `lan`.",
+          "name": "bind",
+          "required": false,
+          "schema": {
+            "description": "Interface IP for the LAN listener. Default: a private LAN IPv4\naddress of this host (never 0.0.0.0). Only with `lan`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        {
           "description": "Label for the guest token (default \"guest\"), named in audit.\nOne token is issued at create; issuing more per-guest tokens is a\nlater slice (the store is already per-guest).",
           "name": "label",
           "required": false,
@@ -6107,6 +6155,18 @@
             "description": "Label for the guest token (default \"guest\"), named in audit.\nOne token is issued at create; issuing more per-guest tokens is a\nlater slice (the store is already per-guest).",
             "type": [
               "string",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "Also open a LAN TLS listener for this share (opt-in). The result\nthen carries a one-time invite string with the guest token inside.",
+          "name": "lan",
+          "required": false,
+          "schema": {
+            "description": "Also open a LAN TLS listener for this share (opt-in). The result\nthen carries a one-time invite string with the guest token inside.",
+            "type": [
+              "boolean",
               "null"
             ]
           }
