@@ -1018,6 +1018,25 @@ pub struct ShareCreateParams {
     /// later slice (the store is already per-guest).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
+    /// Also open a LAN TLS listener for this share (opt-in). The result
+    /// then carries a one-time invite string with the guest token inside.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lan: Option<bool>,
+    /// Interface IP for the LAN listener. Default: a private LAN IPv4
+    /// address of this host (never 0.0.0.0). Only with `lan`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bind: Option<String>,
+}
+
+/// A share's LAN TLS listener as the host sees it. Never the invite or
+/// token: the fingerprint is public, the invite is a secret shown once.
+#[derive(Serialize, JsonSchema, Clone)]
+pub struct ShareLanInfo {
+    /// Bound `ip:port` (ephemeral port, chosen interface IP).
+    pub addr: String,
+    /// SHA-256 hex of the share's self-signed certificate, pinned by
+    /// the guest from the invite.
+    pub fingerprint: String,
 }
 
 /// One guest token as the host sees it. Never carries the token or its hash.
@@ -1047,6 +1066,9 @@ pub struct ShareInfo {
     /// The share endpoint a guest connects to (a local socket path or pipe
     /// name). The endpoint is not the secret; the token is.
     pub endpoint: String,
+    /// The LAN TLS listener, when the share was created with `lan`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lan: Option<ShareLanInfo>,
     pub created_ms: u64,
     /// When it expires; null means the host explicitly chose "until
     /// stopped" (no expiry).
@@ -1068,6 +1090,10 @@ pub struct ShareCreateResult {
     pub label: String,
     /// The capability token, shown once. Core keeps only its hash.
     pub token: String,
+    /// LAN only: the one-time invite (`hc-share://…`, carries the token
+    /// and certificate fingerprint). A secret, shown once, never listed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub invite: Option<String>,
 }
 
 #[derive(Serialize, JsonSchema)]
