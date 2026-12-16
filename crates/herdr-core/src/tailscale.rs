@@ -829,9 +829,9 @@ mod tests {
         // plainly (deny upstream), never hang or fabricate. If a
         // shim ever answers here, the shape is still checked.
         let endpoint = WhoisEndpoint::Vsock { cid: 2, port: 7421 };
-        match crate::platform::tailscale_whois(&endpoint, "100.64.0.2:1234".parse().unwrap()) {
-            Err(e) => assert!(e.contains("whois"), "{e}"),
-            Ok(_) => {} // a real shim answered; guest leg is the verify
+        // Ok = a real shim answered; guest leg is the verify.
+        if let Err(e) = crate::platform::tailscale_whois(&endpoint, "100.64.0.2:1234".parse().unwrap()) {
+            assert!(e.contains("whois"), "{e}");
         }
     }
 
