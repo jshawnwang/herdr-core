@@ -475,8 +475,12 @@ impl tokio::io::AsyncWrite for AsyncWrite {
 }
 
 /// Windows tailscaled LocalAPI is a named pipe: not implemented yet,
-/// plain unavailable (the listener denies, fail closed).
-pub fn tailscale_whois(_socket: &std::path::Path, _peer: std::net::SocketAddr) -> Result<String, String> {
+/// plain unavailable (the listener denies, fail closed). Vsock
+/// whois is a Linux-guest transport, likewise unavailable here.
+pub fn tailscale_whois(
+    _endpoint: &crate::tailscale::WhoisEndpoint,
+    _peer: std::net::SocketAddr,
+) -> Result<String, String> {
     Err("whois: Windows named-pipe LocalAPI not implemented".into())
 }
 pub fn tailscale_split(stream: tokio::net::TcpStream) -> (AsyncRead, AsyncWrite) {
