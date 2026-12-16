@@ -32,6 +32,7 @@ allow_users = ["you@example.com"]
 # allow_tags = ["tag:phone"]
 # allow_capabilities = ["example.com/cap/hc"]
 # whois_socket = "/var/run/tailscale/tailscaled.sock"  # default
+# whois_socket = "vsock:2:7421"  # host WhoIs shim (wasm/tsnet guest, see below)
 ```
 
 Unknown keys in `[tailscale]` are a config error. Config edits by
@@ -73,7 +74,33 @@ core: tailscale audit … decision=method method=terminal.list class=terminal
 ```
 
 No password and no per-connection one-time code: the WhoIs identity
-is the auth. A one-time pairing code as bootstrap UX is design
+is the auth.
+
+### WhoIs in a wasm/tsnet guest (no tailscaled)
+
+When tailscale is a host node (e.g. an unkernel try guest joined
+via a JS/tsnet host) there is no tailscaled in the guest, so the
+default LocalAPI socket does not exist and every hello denies
+`unavailable` — fail closed, correctly. Point `whois_socket` at a
+host shim instead:
+
+```toml
+whois_socket = "vsock:2:7421"
+allow_devices = ["phone.example.ts.net"]
+```
+
+The host answers the same `GET /localapi/v0/whois?addr=<peer>`
+over AF_VSOCK (CID 2, the host, only — the WhoIs source is the
+allowlist trust root, so another guest cannot answer it; vsock is
+a local VM channel, not tailnet-reachable). A malformed `vsock:`
+value refuses to serve, never falls back. The host netmap knows
+peer name + addresses only (no user/tags/capabilities), so a shim
+can only feed `allow_devices`; unknown peers answer 404 and deny.
+WhoIs down or unparsable still denies `unavailable` — there is no
+allow-all fallback. Linux guests only; elsewhere vsock whois is a
+plain unavailable error.
+
+A one-time pairing code as bootstrap UX is design
 only (`hc tailscale pair` says so; `[tailscale.pairing]` /
 `allow_public_keys` are reserved and refuse to serve).
 
@@ -145,6 +172,8 @@ the tailnet (WireGuard), so only dial hosts your tailnet/ACL mean.
   Unverified.
 - Windows: tailscaled LocalAPI is a named pipe, not implemented;
   WhoIs returns a plain unavailable error and connections deny.
+- Vsock WhoIs (`vsock:2:<port>` host shim): Linux guest only,
+  `allow_devices` only, real-guest verification pending.
 - Pairing and per-method roles: unimplemented by design.
 - No accept-loop rate limit / connection cap yet (see above);
   keep the ACL grant narrow.
