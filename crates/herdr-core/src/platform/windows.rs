@@ -423,10 +423,12 @@ impl Listener {
 pub enum AsyncRead {
     Pipe(tokio::io::ReadHalf<tokio::net::windows::named_pipe::NamedPipeServer>),
     Tcp(tokio::net::tcp::OwnedReadHalf),
+    Tls(tokio::io::ReadHalf<tokio_rustls::server::TlsStream<tokio::net::TcpStream>>),
 }
 pub enum AsyncWrite {
     Pipe(tokio::io::WriteHalf<tokio::net::windows::named_pipe::NamedPipeServer>),
     Tcp(tokio::net::tcp::OwnedWriteHalf),
+    Tls(tokio::io::WriteHalf<tokio_rustls::server::TlsStream<tokio::net::TcpStream>>),
 }
 impl tokio::io::AsyncRead for AsyncRead {
     fn poll_read(
@@ -437,6 +439,7 @@ impl tokio::io::AsyncRead for AsyncRead {
         match self.get_mut() {
             Self::Pipe(s) => std::pin::Pin::new(s).poll_read(cx, buf),
             Self::Tcp(s) => std::pin::Pin::new(s).poll_read(cx, buf),
+            Self::Tls(s) => std::pin::Pin::new(s).poll_read(cx, buf),
         }
     }
 }
@@ -449,12 +452,14 @@ impl tokio::io::AsyncWrite for AsyncWrite {
         match self.get_mut() {
             Self::Pipe(s) => std::pin::Pin::new(s).poll_write(cx, buf),
             Self::Tcp(s) => std::pin::Pin::new(s).poll_write(cx, buf),
+            Self::Tls(s) => std::pin::Pin::new(s).poll_write(cx, buf),
         }
     }
     fn poll_flush(self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<io::Result<()>> {
         match self.get_mut() {
             Self::Pipe(s) => std::pin::Pin::new(s).poll_flush(cx),
             Self::Tcp(s) => std::pin::Pin::new(s).poll_flush(cx),
+            Self::Tls(s) => std::pin::Pin::new(s).poll_flush(cx),
         }
     }
     fn poll_shutdown(
@@ -464,6 +469,7 @@ impl tokio::io::AsyncWrite for AsyncWrite {
         match self.get_mut() {
             Self::Pipe(s) => std::pin::Pin::new(s).poll_shutdown(cx),
             Self::Tcp(s) => std::pin::Pin::new(s).poll_shutdown(cx),
+            Self::Tls(s) => std::pin::Pin::new(s).poll_shutdown(cx),
         }
     }
 }
@@ -476,6 +482,11 @@ pub fn tailscale_whois(_socket: &std::path::Path, _peer: std::net::SocketAddr) -
 pub fn tailscale_split(stream: tokio::net::TcpStream) -> (AsyncRead, AsyncWrite) {
     let (r, w) = stream.into_split();
     (AsyncRead::Tcp(r), AsyncWrite::Tcp(w))
+}
+
+pub fn tls_split(stream: tokio_rustls::server::TlsStream<tokio::net::TcpStream>) -> (AsyncRead, AsyncWrite) {
+    let (r, w) = tokio::io::split(stream);
+    (AsyncRead::Tls(r), AsyncWrite::Tls(w))
 }
 
 // Duplex named pipes cannot half-close: read EOF means the client disconnected.
