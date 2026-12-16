@@ -251,7 +251,7 @@ pub fn join(invite: &Invite) -> Result<Joined, RpcError> {
     let hello = call(1, "hello", serde_json::json!({"share_token": invite.token, "framed": false}))?;
     let terminals = call(2, "terminal.list", serde_json::json!({}))?;
     // Best-effort clean close; the share does not depend on it.
-    let _ = reader.get_mut().conn.send_close_notify();
+    reader.get_mut().conn.send_close_notify();
     let mut sink = [0u8; 64];
     let _ = reader.read(&mut sink);
     Ok(Joined { hello, terminals })
