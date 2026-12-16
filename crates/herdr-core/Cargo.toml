@@ -21,6 +21,7 @@ noq = { version = "=1.5.0", default-features = false, features = ["runtime-tokio
 n0-future = "0.3"
 netwatch = "0.20"
 qrcode = { version = "0.15", default-features = false }
+rcgen = { version = "=0.14.10", default-features = false, features = ["aws_lc_rs"] }
 rustls = { version = "=0.23.48", default-features = false, features = ["aws_lc_rs", "std"] }
 socket2 = "0.6"
 time = "0.3"
@@ -63,7 +64,6 @@ windows-sys = { version = "0.61", features = [
 
 [dev-dependencies]
 iroh-relay = { version = "=1.5.0", default-features = false, features = ["server"] }
-rcgen = { version = "=0.14.10", default-features = false, features = ["aws_lc_rs"] }
 tokio = { version = "1", features = ["test-util"] }
 
 [lints]
