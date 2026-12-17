@@ -39,6 +39,7 @@ Sharing
   share ls                    live shares, guests and time left
   share extend <id> [--by 1h] keep a live share going (expired is dead)
   share revoke <id>           close the endpoint, cut its guests
+  share pointer <id> <x> <y>  host pointer presence (never program input)
 
 No terminal
   exec [--on m] <cmd>         run it, print exactly what it wrote, exit with its code

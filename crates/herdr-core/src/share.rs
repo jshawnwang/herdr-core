@@ -16,9 +16,11 @@
 //! Many shares may run at once — different panes to different people, or
 //! the same pane to several guests — each fully isolated: its own id,
 //! endpoint, token, mode, expiry and audit label, and an independent
-//! lifecycle. Pointer presence (a later slice) is scoped per share the
-//! same way: guests of two shares of the same pane do not see each
-//! other's pointer; only the host sees every share's presence. There is
+//! lifecycle. Pointer presence is scoped per share the same way:
+//! guests of two shares of the same pane do not see each other's
+//! pointer; only the host sees every share's presence. Pointer is
+//! presence only (move/ping/highlight in cell coordinates), relayed
+//! as events; it is never forwarded to the program as mouse input. There is
 //! no concurrent-share cap in v1; each guest connection is one observer
 //! stream, and any future cap must fail with an explicit error.
 
@@ -30,6 +32,69 @@ pub use crate::access::{GUEST_METHODS, Grant, HISTORY_CAP, Mode, Principal, Scop
 
 /// Hello feature name for share endpoints.
 pub const FEATURE: &str = "share";
+
+/// Hello feature name for pointer presence on a share.
+pub const POINTER_FEATURE: &str = "share-pointer";
+
+/// Move events closer than this from one guest are coalesced (the
+/// stored position still updates; subscribers hear at most ~30/s).
+const MOVE_MIN_INTERVAL: std::time::Duration = std::time::Duration::from_millis(33);
+/// Ping/highlight events closer than this from one guest are dropped.
+const PING_MIN_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
+/// Presence older than this is stale and leaves snapshots.
+const PRESENCE_FRESH: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// Deterministic presence colours, picked by share+guest identity so a
+/// guest keeps its colour across reconnects with the same token.
+const PRESENCE_COLORS: &[&str] = &["red", "orange", "yellow", "green", "teal", "blue", "purple", "pink"];
+
+pub fn presence_color(share_id: &str, token_id: &str) -> &'static str {
+    let hash = hash_secret(&format!("{share_id}:{token_id}"));
+    PRESENCE_COLORS[hash[0] as usize % PRESENCE_COLORS.len()]
+}
+
+/// One participant's pointer presence on one share. Cell coordinates in
+/// the shared terminal's grid, already clamped to it.
+#[derive(Clone, Debug)]
+pub struct Presence {
+    pub share_id: String,
+    /// Shared terminal address at publish time (the share may already
+    /// be gone when the final clear is emitted).
+    pub terminal: String,
+    /// Guest token id, or "host" for the host's own pointer.
+    pub token_id: String,
+    pub label: String,
+    pub host: bool,
+    pub color: &'static str,
+    /// "move" | "ping" | "highlight" | "clear".
+    pub kind: String,
+    pub x: u16,
+    pub y: u16,
+    /// Highlight range end, when kind is "highlight".
+    pub x2: Option<u16>,
+    pub y2: Option<u16>,
+    updated: std::time::Instant,
+}
+
+impl Presence {
+    pub fn fresh(&self) -> bool {
+        self.updated.elapsed() < PRESENCE_FRESH
+    }
+
+    /// The event/snapshot shape subscribers see.
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "share": self.share_id,
+            "terminal": self.terminal,
+            "guest": {"label": self.label, "color": self.color, "host": self.host},
+            "kind": self.kind,
+            "x": self.x,
+            "y": self.y,
+            "x2": self.x2,
+            "y2": self.y2,
+        })
+    }
+}
 
 /// Failed token attempts allowed in a minute, across all share endpoints,
 /// before further attempts are refused for a while.
@@ -119,6 +184,10 @@ pub struct Shares {
     /// (expired vs revoked vs pane-exit) even after the sweep removed it.
     ended: std::collections::HashMap<String, &'static str>,
     auth_failures: std::collections::VecDeque<u64>,
+    /// Live pointer presence, scoped per share (see module note).
+    presence: Vec<Presence>,
+    /// Last emitted pointer event per (share, guest), for flood control.
+    pointer_emitted: std::collections::HashMap<(String, String), std::time::Instant>,
 }
 
 impl Shares {
@@ -230,6 +299,11 @@ impl Shares {
                 Err(RpcError::invalid_params(format!("guest token {token_id:?} is ambiguous")).with_hint("hc share ls"))
             }
         }
+    }
+
+    /// Live shares without pruning (read-only peek for prefix lookup).
+    pub fn list_peek(&self) -> Vec<Share> {
+        self.shares.iter().filter(|s| !s.expired()).cloned().collect()
     }
 
     pub fn get(&self, id: &str) -> Option<&Share> {
@@ -386,6 +460,92 @@ impl Shares {
         self.shares.iter().position(|s| s.id == id).map(|i| self.shares.remove(i))
     }
 
+    /// Records one pointer event and says whether subscribers should
+    /// hear it now. Moves inside the coalesce window update the stored
+    /// position without emitting; ping/highlight floods are dropped the
+    /// same way. Coordinates are clamped to the pane grid. Presence
+    /// never touches the program: this only stores and relays.
+    #[allow(clippy::too_many_arguments)]
+    pub fn pointer(
+        &mut self,
+        share_id: &str,
+        terminal: &str,
+        token_id: &str,
+        label: &str,
+        host: bool,
+        kind: &str,
+        x: i64,
+        y: i64,
+        x2: Option<i64>,
+        y2: Option<i64>,
+        cols: u16,
+        rows: u16,
+    ) -> Result<(Presence, bool), RpcError> {
+        if !matches!(kind, "move" | "ping" | "highlight" | "clear") {
+            return Err(RpcError::invalid_params(format!(
+                "pointer kind must be move, ping, highlight or clear, not {kind:?}"
+            )));
+        }
+        if cols == 0 || rows == 0 {
+            return Err(RpcError::new("unavailable", "the shared terminal has no grid yet", ""));
+        }
+        let clamp = |v: i64, max: u16| v.clamp(0, i64::from(max - 1)) as u16;
+        let mut presence = Presence {
+            share_id: share_id.to_string(),
+            terminal: terminal.to_string(),
+            token_id: token_id.to_string(),
+            label: label.to_string(),
+            host,
+            color: presence_color(share_id, token_id),
+            kind: kind.to_string(),
+            x: clamp(x, cols),
+            y: clamp(y, rows),
+            x2: x2.map(|v| clamp(v, cols)),
+            y2: y2.map(|v| clamp(v, rows)),
+            updated: std::time::Instant::now(),
+        };
+        if kind == "highlight" && (presence.x2.is_none() || presence.y2.is_none()) {
+            return Err(RpcError::invalid_params("highlight needs x2 and y2 (the range end)"));
+        }
+        self.presence.retain(|p| !(p.share_id == share_id && p.token_id == token_id));
+        if kind == "clear" {
+            self.pointer_emitted.remove(&(share_id.to_string(), token_id.to_string()));
+            return Ok((presence, true));
+        }
+        let key = (share_id.to_string(), token_id.to_string());
+        let min = if kind == "move" { MOVE_MIN_INTERVAL } else { PING_MIN_INTERVAL };
+        let emit = self.pointer_emitted.get(&key).is_none_or(|at| at.elapsed() >= min);
+        if emit {
+            self.pointer_emitted.insert(key, std::time::Instant::now());
+        }
+        presence.updated = std::time::Instant::now();
+        self.presence.push(presence.clone());
+        Ok((presence, emit))
+    }
+
+    /// Fresh presence on one share (its guests plus the host).
+    pub fn presence_for(&self, share_id: &str) -> Vec<Presence> {
+        self.presence.iter().filter(|p| p.share_id == share_id && p.fresh()).cloned().collect()
+    }
+
+    /// Fresh presence on every share: the host's view.
+    pub fn all_presence(&self) -> Vec<Presence> {
+        self.presence.iter().filter(|p| p.fresh()).cloned().collect()
+    }
+
+    /// Removes presence (share ended, or one guest cut) and returns it
+    /// so the caller can emit a final clear to whoever was watching.
+    pub fn take_presence(&mut self, share_id: &str, token_id: Option<&str>) -> Vec<Presence> {
+        let (taken, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.presence)
+            .into_iter()
+            .partition(|p| p.share_id == share_id && token_id.is_none_or(|t| p.token_id == t));
+        self.presence = kept;
+        for p in &taken {
+            self.pointer_emitted.remove(&(p.share_id.clone(), p.token_id.clone()));
+        }
+        taken
+    }
+
     /// Shares that are over (expired, or their one terminal ended): removed
     /// and returned with the reason so the caller can close their endpoints
     /// and cut guests with an honest message.
@@ -527,7 +687,6 @@ mod tests {
             "share.create",
             "share.list",
             "share.revoke",
-            "share.presence",
             "server.stop",
             "server.status",
             "network.status",
@@ -683,5 +842,39 @@ mod tests {
         let ended = shares.take_ended(2000, live);
         assert_eq!(ended.iter().map(|(s, _)| &s.id).collect::<Vec<_>>(), vec![&short.id]);
         assert_eq!(ended[0].1, "share expired");
+    }
+
+    #[test]
+    fn pointer_presence_scoped_clamped_and_flood_coalesced() {
+        let mut shares = Shares::default();
+        let (a, _, _) = shares.create(one(3, 100), Mode::Pointer, Some(3600), "alice", 1000);
+        let (b, _, _) = shares.create(one(3, 100), Mode::Pointer, Some(3600), "bob", 1000);
+        // Out-of-bounds clamps to the grid; colour is deterministic.
+        let (p, emit) =
+            shares.pointer(&a.id, "t3", "tok-a", "alice", false, "move", 999, -5, None, None, 80, 24).unwrap();
+        assert!(emit && p.x == 79 && p.y == 0, "{p:?}");
+        assert_eq!(p.color, presence_color(&a.id, "tok-a"));
+        // Flood: immediate moves coalesce, position still updates.
+        let mut emitted = 0;
+        for i in 0..50 {
+            let (_, emit) =
+                shares.pointer(&a.id, "t3", "tok-a", "alice", false, "move", i, 1, None, None, 80, 24).unwrap();
+            emitted += usize::from(emit);
+        }
+        assert!(emitted <= 2, "flood coalesced, emitted {emitted}");
+        assert_eq!(shares.presence_for(&a.id)[0].x, 49, "latest position kept");
+        // Same pane, other share: presence is scoped per share.
+        shares.pointer(&b.id, "t3", "tok-b", "bob", false, "ping", 1, 1, None, None, 80, 24).unwrap();
+        assert_eq!(shares.presence_for(&a.id).len(), 1);
+        assert_eq!(shares.presence_for(&b.id)[0].label, "bob");
+        assert_eq!(shares.all_presence().len(), 2, "host sees all");
+        // Highlight needs its range end; bad kinds are refused.
+        assert!(shares.pointer(&a.id, "t3", "tok-a", "alice", false, "highlight", 0, 0, None, None, 80, 24).is_err());
+        assert!(shares.pointer(&a.id, "t3", "tok-a", "alice", false, "click", 0, 0, None, None, 80, 24).is_err());
+        // Clear + take_presence (revoke/expiry path) empty the scope.
+        shares.pointer(&a.id, "t3", "tok-a", "alice", false, "clear", 0, 0, None, None, 80, 24).unwrap();
+        assert!(shares.presence_for(&a.id).is_empty());
+        assert_eq!(shares.take_presence(&b.id, None).len(), 1);
+        assert!(shares.all_presence().is_empty());
     }
 }

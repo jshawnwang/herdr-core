@@ -48,7 +48,13 @@ per-share self-signed certificate; the one-time invite pins the
 certificate fingerprint and carries the token, which the guest sends
 only inside TLS after the fingerprint verifies. Plain LAN TCP with a
 bearer token is not offered. Same LAN/VLAN/VPN only: no NAT traversal,
-no discovery; the listener closes with the share.
+no discovery; the listener closes with the share. Pointer mode adds
+presence only: move/ping/highlight in cell coordinates relayed as
+events to that share's guests and the host, scoped per share, flood
+coalesced, clamped to the pane grid, cleared on revoke/expiry/pane
+exit. Pointer is never forwarded to the program as mouse input, and
+view-mode guests cannot publish it. The host publishes its own pointer
+per share (`hc share pointer`); not publishing is the opt-out.
 
 ## Sessions
 

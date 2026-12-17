@@ -125,7 +125,18 @@ hc share join 'hc-share://192.168.1.20:51234/<id>?fp=<fingerprint>&token=<token>
 hc share ls                                            # live shares, guests, time left
 hc share extend <id> --by 1h                           # only before expiry
 hc share revoke <id>                                   # endpoint closes, guests cut
+hc share pointer <id> <x> <y> [--ping|--to x,y|--clear]  # host pointer presence
 ```
+
+Pointer mode (`--mode pointer`) adds presence: the guest publishes
+move/ping/highlight cell coordinates (`share.pointer`), relayed as
+`pointer` events to that share's guests and the host, scoped per share
+(guests of another share of the same pane never see it), with the
+guest's label and a deterministic colour. It is presence only — never
+forwarded to the program as mouse input. View guests cannot publish.
+The host publishes its own pointer per share with `hc share pointer`;
+not publishing is the opt-out. `events.subscribe` carries a fresh
+presence snapshot in scope.
 
 Many shares can run at once (different panes to different people, or the
 same pane to several guests); each is isolated with its own token, mode

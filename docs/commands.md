@@ -49,6 +49,7 @@ Sharing
   share ls                    live shares, guests and time left
   share extend <id> [--by 1h] keep a live share going (expired is dead)
   share revoke <id>           close the endpoint, cut its guests
+  share pointer <id> <x> <y>  host pointer presence (never program input)
 
 No terminal
   exec [--on m] <cmd>         run it, print exactly what it wrote, exit with its code
@@ -638,12 +639,13 @@ Share a terminal observe-only: a scoped endpoint guests join with a token
 Usage: hc share [OPTIONS] <COMMAND>
 
 Commands:
-  create  Share one terminal observe-only: prints the endpoint and the guest token (shown once)
-  ls      List live shares, their guests and time left
-  revoke  Revoke a share: its endpoint closes and its guests are cut. Other shares are uninterrupted
-  join    Join a LAN share from its invite: verifies the certificate fingerprint, then shows the grant and the shared terminal
-  extend  Extend a live share's expiry (before it expires; expired is dead)
-  help    Print this message or the help of the given subcommand(s)
+  create   Share one terminal observe-only: prints the endpoint and the guest token (shown once)
+  ls       List live shares, their guests and time left
+  revoke   Revoke a share: its endpoint closes and its guests are cut. Other shares are uninterrupted
+  join     Join a LAN share from its invite: verifies the certificate fingerprint, then shows the grant and the shared terminal
+  pointer  Publish the host pointer on a share (presence only, never input to the program). Not publishing is the opt-out; --clear removes it
+  extend   Extend a live share's expiry (before it expires; expired is dead)
+  help     Print this message or the help of the given subcommand(s)
 
 Options:
       --json  JSON output even in a terminal
@@ -711,6 +713,26 @@ Usage: hc share ls [OPTIONS]
 Options:
       --json  JSON output even in a terminal
   -h, --help  Print help
+```
+
+## hc share pointer
+
+```text
+Publish the host pointer on a share (presence only, never input to the program). Not publishing is the opt-out; --clear removes it
+
+Usage: hc share pointer [OPTIONS] <ID> [X] [Y]
+
+Arguments:
+  <ID>  The share id, or an unambiguous prefix
+  [X]   Cell column
+  [Y]   Cell row
+
+Options:
+      --json     JSON output even in a terminal
+      --ping     Ping (click) instead of move
+      --to <TO>  Highlight range end as x,y
+      --clear    Clear the host pointer
+  -h, --help     Print help
 ```
 
 ## hc share revoke

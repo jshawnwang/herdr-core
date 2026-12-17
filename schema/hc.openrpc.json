@@ -1705,6 +1705,10 @@
       "ShareGrantInfo": {
         "description": "What a guest's hello on a share endpoint reports about its grant.",
         "properties": {
+          "color": {
+            "description": "This guest's deterministic pointer-presence colour.",
+            "type": "string"
+          },
           "expires_ms": {
             "description": "When the share expires; null means until stopped.",
             "format": "uint64",
@@ -1753,6 +1757,7 @@
           "id",
           "token_id",
           "label",
+          "color",
           "scope",
           "mode"
         ],
@@ -1918,6 +1923,67 @@
         ],
         "type": "object"
       },
+      "SharePointerResult": {
+        "properties": {
+          "color": {
+            "type": "string"
+          },
+          "emitted": {
+            "description": "False when flood coalescing held this event back from\nsubscribers (the stored position still updated).",
+            "type": "boolean"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "label": {
+            "type": "string"
+          },
+          "share": {
+            "type": "string"
+          },
+          "x": {
+            "description": "Clamped cell coordinates subscribers see.",
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "x2": {
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "y": {
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "y2": {
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "share",
+          "kind",
+          "emitted",
+          "label",
+          "color",
+          "x",
+          "y"
+        ],
+        "type": "object"
+      },
       "ShareRevokeResult": {
         "properties": {
           "revoked": {
@@ -2069,6 +2135,11 @@
               "null"
             ]
           },
+          "presence": {
+            "description": "Fresh pointer presence in scope: a share guest hears only its\nshare's, the host hears every share's. Empty when none.",
+            "items": true,
+            "type": "array"
+          },
           "seq": {
             "description": "Events after this sequence follow. After a `missed` snapshot, ignore\nevents whose seq is not above the snapshot's.",
             "format": "uint64",
@@ -2085,7 +2156,8 @@
         },
         "required": [
           "seq",
-          "terminals"
+          "terminals",
+          "presence"
         ],
         "type": "object"
       },
@@ -6172,11 +6244,11 @@
           }
         },
         {
-          "description": "\"view\" (default) or \"pointer\" (presence, a later slice; stored and\nenforced now).",
+          "description": "\"view\" (default) or \"pointer\" (view plus pointer presence:\nmove/ping/highlight relayed to the host, never program input).",
           "name": "mode",
           "required": false,
           "schema": {
-            "description": "\"view\" (default) or \"pointer\" (presence, a later slice; stored and\nenforced now).",
+            "description": "\"view\" (default) or \"pointer\" (view plus pointer presence:\nmove/ping/highlight relayed to the host, never program input).",
             "type": [
               "string",
               "null"
@@ -6348,6 +6420,122 @@
         "name": "result",
         "schema": {
           "$ref": "#/components/schemas/ShareExtendResult"
+        }
+      }
+    },
+    {
+      "description": "Pointer presence on a share: move/ping/highlight/clear in cell coordinates, relayed as pointer events to that share's guests and the host. Presence only, never program input. Pointer-mode guests and the host (naming the share) may publish; view guests are denied.",
+      "errors": [
+        {
+          "code": -32602,
+          "data": {
+            "kind": "invalid_params"
+          },
+          "message": "invalid_params"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "not_found"
+          },
+          "message": "not_found"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "denied"
+          },
+          "message": "denied"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "unavailable"
+          },
+          "message": "unavailable"
+        }
+      ],
+      "name": "share.pointer",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "\"move\" | \"ping\" | \"highlight\" | \"clear\".",
+          "name": "kind",
+          "required": true,
+          "schema": {
+            "description": "\"move\" | \"ping\" | \"highlight\" | \"clear\".",
+            "type": "string"
+          }
+        },
+        {
+          "description": "Host only: the share id or an unambiguous prefix. A guest naming\nanother share is denied.",
+          "name": "share",
+          "required": false,
+          "schema": {
+            "description": "Host only: the share id or an unambiguous prefix. A guest naming\nanother share is denied.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "Cell column (clamped to the pane grid). Not needed for clear.",
+          "name": "x",
+          "required": false,
+          "schema": {
+            "description": "Cell column (clamped to the pane grid). Not needed for clear.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "Highlight range end column (highlight only).",
+          "name": "x2",
+          "required": false,
+          "schema": {
+            "description": "Highlight range end column (highlight only).",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "Cell row (clamped to the pane grid). Not needed for clear.",
+          "name": "y",
+          "required": false,
+          "schema": {
+            "description": "Cell row (clamped to the pane grid). Not needed for clear.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "Highlight range end row (highlight only).",
+          "name": "y2",
+          "required": false,
+          "schema": {
+            "description": "Highlight range end row (highlight only).",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/SharePointerResult"
         }
       }
     },
