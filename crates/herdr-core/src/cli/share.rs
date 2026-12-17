@@ -25,6 +25,25 @@ pub(super) enum ShareCmd {
         /// The hc-share://… invite the host gave you (a secret).
         invite: String,
     },
+    /// Publish the host pointer on a share (presence only, never input
+    /// to the program). Not publishing is the opt-out; --clear removes it.
+    Pointer {
+        /// The share id, or an unambiguous prefix.
+        id: String,
+        /// Cell column.
+        x: Option<i64>,
+        /// Cell row.
+        y: Option<i64>,
+        /// Ping (click) instead of move.
+        #[arg(long)]
+        ping: bool,
+        /// Highlight range end as x,y.
+        #[arg(long)]
+        to: Option<String>,
+        /// Clear the host pointer.
+        #[arg(long)]
+        clear: bool,
+    },
     /// Extend a live share's expiry (before it expires; expired is dead).
     Extend {
         /// The share id, or an unambiguous prefix.
@@ -185,6 +204,36 @@ pub(super) fn share(action: ShareCmd, call: impl Fn(&str, Value) -> Result<Value
                 if rows.is_empty() { "no terminals visible".into() } else { rows.join("\n") }
             );
             Out { json: json!({"hello": joined.hello, "terminals": joined.terminals}), human }
+        }
+        ShareCmd::Pointer { id, x, y, ping, to, clear } => {
+            let (kind, x2, y2) = if clear {
+                ("clear", None, None)
+            } else if let Some(to) = &to {
+                let (a, b) = to
+                    .split_once(',')
+                    .ok_or_else(|| RpcError::new("usage", format!("bad --to {to:?}"), "use --to x,y"))?;
+                let parse = |v: &str| {
+                    v.parse::<i64>().map_err(|_| RpcError::new("usage", format!("bad --to {to:?}"), "use --to x,y"))
+                };
+                ("highlight", Some(parse(a)?), Some(parse(b)?))
+            } else if ping {
+                ("ping", None, None)
+            } else {
+                ("move", None, None)
+            };
+            if !clear && (x.is_none() || y.is_none()) {
+                return Err(RpcError::new("usage", "share pointer needs x and y", "hc share pointer <id> <x> <y>"));
+            }
+            let r = call("share.pointer", json!({"share": id, "kind": kind, "x": x, "y": y, "x2": x2, "y2": y2}))?;
+            let human = format!(
+                "pointer {} on share {} at {},{}{}",
+                r["kind"].as_str().unwrap_or("?"),
+                r["share"].as_str().unwrap_or("?"),
+                r["x"],
+                r["y"],
+                if r["emitted"] == false { " (coalesced)" } else { "" }
+            );
+            Out { json: r, human }
         }
         ShareCmd::Extend { id, by } => {
             let r = call("share.extend", json!({"id": id, "by_seconds": duration_seconds(&by)?}))?;
