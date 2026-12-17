@@ -570,6 +570,9 @@ pub struct SubscribeResult {
     /// Framed mode: the channel events arrive on (JSON lines, with credit).
     /// Plain mode: none; this connection now carries only notifications.
     pub channel: Option<u32>,
+    /// Fresh pointer presence in scope: a share guest hears only its
+    /// share's, the host hears every share's. Empty when none.
+    pub presence: Vec<serde_json::Value>,
 }
 
 /// A plain-mode subscription handed to the connection after the reply.
@@ -1005,8 +1008,8 @@ pub struct ShareCreateParams {
     /// The terminal to share.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub terminal: Option<String>,
-    /// "view" (default) or "pointer" (presence, a later slice; stored and
-    /// enforced now).
+    /// "view" (default) or "pointer" (view plus pointer presence:
+    /// move/ping/highlight relayed to the host, never program input).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<String>,
     /// Seconds until the share expires (default 3600, at most 604800).
@@ -1119,6 +1122,8 @@ pub struct ShareGrantInfo {
     /// The guest token this connection authenticated with.
     pub token_id: String,
     pub label: String,
+    /// This guest's deterministic pointer-presence colour.
+    pub color: String,
     /// "one" (the only scope in v1).
     pub scope: String,
     /// The shared terminal's address.
@@ -1144,4 +1149,49 @@ pub struct ShareExtendParams {
 #[derive(Serialize, JsonSchema)]
 pub struct ShareExtendResult {
     pub share: ShareInfo,
+}
+
+/// Pointer presence on a share: move/ping/highlight in cell coordinates
+/// of the shared terminal, or clear. Presence only — never forwarded to
+/// the program as mouse input. A pointer-mode guest publishes to its own
+/// share (no `share` needed); the host publishes with `share` naming the
+/// share, and simply not publishing is the host opt-out.
+#[derive(Deserialize, JsonSchema)]
+pub struct SharePointerParams {
+    /// Host only: the share id or an unambiguous prefix. A guest naming
+    /// another share is denied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub share: Option<String>,
+    /// "move" | "ping" | "highlight" | "clear".
+    pub kind: String,
+    /// Cell column (clamped to the pane grid). Not needed for clear.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub x: Option<i64>,
+    /// Cell row (clamped to the pane grid). Not needed for clear.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub y: Option<i64>,
+    /// Highlight range end column (highlight only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub x2: Option<i64>,
+    /// Highlight range end row (highlight only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub y2: Option<i64>,
+}
+
+#[derive(Serialize, JsonSchema)]
+pub struct SharePointerResult {
+    pub share: String,
+    pub kind: String,
+    /// False when flood coalescing held this event back from
+    /// subscribers (the stored position still updated).
+    pub emitted: bool,
+    pub label: String,
+    pub color: String,
+    /// Clamped cell coordinates subscribers see.
+    pub x: u16,
+    pub y: u16,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub x2: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub y2: Option<u16>,
 }
