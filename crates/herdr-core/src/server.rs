@@ -338,9 +338,21 @@ pub fn spawn_share_lan(
 /// Closes a share's endpoint and cuts its guests, with the honest reason
 /// (host revoke, expiry and pane-exit stay distinct in guest message and
 /// audit). New joins are refused because the listener is gone.
+/// Emits a final pointer clear for removed presence, so watchers do
+/// not keep a ghost cursor after revoke/expiry/pane-exit.
+fn clear_presence(core: &Arc<Core>, st: &mut crate::runtime::State, share_id: &str, token_id: Option<&str>) {
+    for mut presence in st.shares.take_presence(share_id, token_id) {
+        presence.kind = "clear".into();
+        let terminal = presence.terminal.clone();
+        let data = presence.to_json();
+        core.pointer_event(st, share_id, &terminal, data);
+    }
+}
+
 pub fn close_share(core: &Arc<Core>, share_id: &str, reason: &str) {
     let (endpoint, lan, conns) = {
         let mut st = core.lock();
+        clear_presence(core, &mut st, share_id, None);
         let endpoint = st.share_endpoints.remove(share_id);
         let lan = st.share_lan.remove(share_id);
         let conns: Vec<_> =
@@ -367,6 +379,7 @@ pub fn close_share(core: &Arc<Core>, share_id: &str, reason: &str) {
 pub fn cut_guest(core: &Arc<Core>, share_id: &str, token_id: &str, reason: &str) {
     let conns: Vec<_> = {
         let mut st = core.lock();
+        clear_presence(core, &mut st, share_id, Some(token_id));
         let conns: Vec<_> = st
             .share_conns
             .iter()

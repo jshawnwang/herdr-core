@@ -907,6 +907,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("share ls", "share.list"),
     ("share revoke", "share.revoke"),
     ("share extend", "share.extend"),
+    ("share pointer", "share.pointer"),
 ];
 /// Methods without a command: handshake, opaque document storage, and the
 /// pieces of a put between cores.

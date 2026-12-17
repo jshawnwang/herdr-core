@@ -27,6 +27,7 @@ pub const FEATURES: &[&str] = &[
     "put_chunks",
     crate::network::FEATURE,
     crate::share::FEATURE,
+    crate::share::POINTER_FEATURE,
 ];
 
 pub const FINISHED_LINES: usize = 1000;
@@ -232,6 +233,9 @@ methods! { Ctx<'_>;
     "share.extend" => share_extend, ShareExtendParams => ShareExtendResult,
         "Extend a live share's expiry by by_seconds, before it expires. An expired share is dead forever and cannot be extended. Local only.",
         errors ["invalid_params", "not_found", "denied"];
+    "share.pointer" => share_pointer, SharePointerParams => SharePointerResult,
+        "Pointer presence on a share: move/ping/highlight/clear in cell coordinates, relayed as pointer events to that share's guests and the host. Presence only, never program input. Pointer-mode guests and the host (naming the share) may publish; view guests are denied.",
+        errors ["invalid_params", "not_found", "denied", "unavailable"];
     "rpc.discover" => rpc_discover, Empty => serde_json::Value,
         "The whole API as an OpenRPC document: every method with its params, result and errors in JSON Schema.",
         errors [];
@@ -270,10 +274,18 @@ async fn hello(core: Ctx<'_>, p: HelloParams) -> Result<HelloResult, RpcError> {
             core: core.info.clone(),
             framed: p.framed,
             methods: crate::share::GUEST_METHODS.iter().map(|m| m.to_string()).collect(),
-            features: ["framed", "attach", "events", "status", "resize_notifications", crate::share::FEATURE]
-                .iter()
-                .map(|m| m.to_string())
-                .collect(),
+            features: [
+                "framed",
+                "attach",
+                "events",
+                "status",
+                "resize_notifications",
+                crate::share::FEATURE,
+                crate::share::POINTER_FEATURE,
+            ]
+            .iter()
+            .map(|m| m.to_string())
+            .collect(),
             login_session: None,
             keeps_running_after_logout: None,
             logout_linger_user: None,
@@ -751,18 +763,27 @@ async fn events_subscribe(core: Ctx<'_>, p: SubscribeParams) -> Result<Subscribe
         }
         (None, None) => return Err(RpcError::internal("no connection to deliver events on")),
     };
-    let (seq, terminals) = {
+    let (seq, terminals, presence) = {
         let mut st = core.lock();
         let terminals = core.matching(&st, &filter);
+        // Presence snapshot in the subscriber's scope: a guest only its
+        // share's, the host every share's.
+        let presence = match &guest {
+            Some(grant) => st.shares.presence_for(&grant.share_id),
+            None => st.shares.all_presence(),
+        }
+        .iter()
+        .map(|p| p.to_json())
+        .collect();
         core.subscribe(&mut st, filter, sink);
-        (st.events.seq, terminals)
+        (st.events.seq, terminals, presence)
     };
     if let (Some(channel), Some(conn)) = (channel, core.conn)
         && !conn.network
     {
         crate::server::heartbeat(core.core.clone(), conn.clone(), channel);
     }
-    Ok(SubscribeResult { seq, terminals, channel })
+    Ok(SubscribeResult { seq, terminals, channel, presence })
 }
 
 /// A machine name that is free: valid, not another machine's, not this core's own.
@@ -1096,6 +1117,7 @@ fn grant_info(core: Ctx<'_>, grant: &crate::share::Grant) -> ShareGrantInfo {
         id: grant.share_id.clone(),
         token_id: grant.token_id.clone(),
         label: grant.label.clone(),
+        color: crate::share::presence_color(&grant.share_id, &grant.token_id).into(),
         scope: grant.scope.as_str().into(),
         terminal: grant.scope.terminal_address().map(String::from),
         mode: grant.mode.as_str().into(),
@@ -1274,6 +1296,89 @@ async fn share_extend(core: Ctx<'_>, p: ShareExtendParams) -> Result<ShareExtend
     }
     let share = core.lock().shares.extend(&p.id, p.by_seconds, now_ms())?;
     Ok(ShareExtendResult { share: share_info(core, &share) })
+}
+
+/// Pointer presence publish. A pointer-mode guest publishes to its own
+/// share; the host publishes to a named share (not publishing is the
+/// opt-out). View guests are denied honestly. The event relays to that
+/// share's guests and host subscribers only, and never reaches the
+/// program: no input path is touched here.
+async fn share_pointer(core: Ctx<'_>, p: SharePointerParams) -> Result<SharePointerResult, RpcError> {
+    let (share_id, token_id, label, host) = match core.principal.grant() {
+        Some(grant) => {
+            if grant.mode != crate::share::Mode::Pointer {
+                return Err(RpcError::new(
+                    "denied",
+                    "this share is view-only; pointer presence needs a pointer share",
+                    "ask the host for a pointer share",
+                ));
+            }
+            if p.share.as_deref().is_some_and(|id| id != grant.share_id) {
+                return Err(crate::share::denied("share.pointer"));
+            }
+            (grant.share_id.clone(), grant.token_id.clone(), grant.label.clone(), false)
+        }
+        None => {
+            require_share_host(core)?;
+            let named = p.share.as_deref().ok_or_else(|| {
+                RpcError::invalid_params("the host names the share: share.pointer {share, kind, x, y}")
+            })?;
+            let st = core.lock();
+            let matches: Vec<crate::share::Share> =
+                st.shares.list_peek().into_iter().filter(|s| s.id == named || s.id.starts_with(named)).collect();
+            match matches.as_slice() {
+                [share] => (share.id.clone(), "host".to_string(), "host".to_string(), true),
+                [] => return Err(RpcError::new("not_found", format!("no share {named:?}"), "hc share ls")),
+                _ => {
+                    return Err(RpcError::invalid_params(format!("share prefix {named:?} is ambiguous"))
+                        .with_hint("hc share ls"));
+                }
+            }
+        }
+    };
+    let (presence, emitted, terminal) = {
+        let mut st = core.lock();
+        let share = st
+            .shares
+            .get(&share_id)
+            .ok_or_else(|| RpcError::new("denied", "this share has ended", "ask the host for a new share"))?
+            .clone();
+        let crate::share::Scope::One { terminal: id, address, .. } = &share.scope;
+        let t = st.reg.terminals.get(id).cloned().ok_or_else(|| {
+            RpcError::new("denied", "the shared terminal has ended; this share is over", "ask the host for a new share")
+        })?;
+        let (presence, emitted) = st.shares.pointer(
+            &share_id,
+            address,
+            &token_id,
+            &label,
+            host,
+            &p.kind,
+            p.x.unwrap_or(0),
+            p.y.unwrap_or(0),
+            p.x2,
+            p.y2,
+            t.cols,
+            t.rows,
+        )?;
+        if emitted {
+            let data = presence.to_json();
+            core.pointer_event(&mut st, &share_id, address, data);
+        }
+        (presence, emitted, address.clone())
+    };
+    let _ = terminal;
+    Ok(SharePointerResult {
+        share: share_id,
+        kind: presence.kind.clone(),
+        emitted,
+        label: presence.label.clone(),
+        color: presence.color.into(),
+        x: presence.x,
+        y: presence.y,
+        x2: presence.x2,
+        y2: presence.y2,
+    })
 }
 
 async fn rpc_discover(_: Ctx<'_>, _: Empty) -> Result<serde_json::Value, RpcError> {

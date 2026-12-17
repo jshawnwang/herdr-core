@@ -30,8 +30,17 @@ use std::sync::{Mutex, OnceLock};
 
 /// The whole guest surface. Everything else is denied, including share
 /// management, machines, files, exec and every terminal mutation.
-pub const GUEST_METHODS: &[&str] =
-    &["hello", "terminal.list", "terminal.get", "terminal.read", "terminal.attach", "events.subscribe"];
+pub const GUEST_METHODS: &[&str] = &[
+    "hello",
+    "terminal.list",
+    "terminal.get",
+    "terminal.read",
+    "terminal.attach",
+    "events.subscribe",
+    // Presence only, and only for pointer-mode guests: the handler
+    // denies view guests. Never program input.
+    "share.pointer",
+];
 
 /// History a guest may ask for in one read or attach, however much it asks.
 pub const HISTORY_CAP: usize = 200;
@@ -39,8 +48,8 @@ pub const HISTORY_CAP: usize = 200;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
     View,
-    /// Presence (cursor/ping) is a later slice; the mode is stored and
-    /// enforced now, so a view guest can never send presence.
+    /// Presence (cursor/ping/highlight) on top of view. A view guest
+    /// can never send presence; pointer is never program input.
     Pointer,
 }
 

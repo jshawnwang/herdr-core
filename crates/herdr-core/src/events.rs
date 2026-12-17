@@ -334,6 +334,53 @@ impl Core {
         st.events.subs = subs;
     }
 
+    /// Pointer presence on one share: that share's guests and the host
+    /// (non-guest subscribers watching the terminal) hear it; guests of
+    /// another share of the same pane never do. Presence only — this
+    /// never reaches the program.
+    pub fn pointer_event(&self, st: &mut State, share_id: &str, terminal: &str, data: Value) {
+        st.events.seq += 1;
+        let params = json!({"type": "pointer", "terminal": terminal, "seq": st.events.seq, "data": data});
+        let line = notification("event", params);
+        let mut subs = std::mem::take(&mut st.events.subs);
+        subs.retain(|sub| {
+            let hears = match &sub.filter.share {
+                Some(grant) => grant.share_id == share_id,
+                None => {
+                    sub.filter.wants_terminals()
+                        && sub.filter.terminal.as_ref().is_none_or(|a| a == terminal)
+                        && sub.filter.children_of.is_none()
+                        && sub.filter.labels.is_empty()
+                }
+            };
+            if !hears {
+                return true;
+            }
+            match &sub.sink {
+                Sink::Framed { conn, channel } => {
+                    let fresh = || notification("missed", self.snapshot(st, &sub.filter));
+                    conn.with(|out| {
+                        if !out.data_lines(*channel, line.as_bytes()) {
+                            out.data(*channel, fresh().as_bytes());
+                        }
+                    });
+                    true
+                }
+                Sink::Plain { tx, behind, .. } => match tx.try_send(line.clone()) {
+                    Ok(()) => true,
+                    Err(mpsc::error::TrySendError::Full(_)) => {
+                        behind.store(true, Ordering::SeqCst);
+                        true
+                    }
+                    Err(mpsc::error::TrySendError::Closed(_)) => false,
+                },
+                Sink::Waiter(_) => true,
+            }
+        });
+        st.events.subs = subs;
+        self.changed.notify_waiters();
+    }
+
     /// Drops a share's plain guest subscriptions; their connections see the
     /// channel close and end.
     pub fn cut_share_subs(&self, st: &mut State, share_id: &str, token_id: Option<&str>, reason: &str) {
