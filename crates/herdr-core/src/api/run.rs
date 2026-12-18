@@ -228,7 +228,15 @@ async fn start<'a>(
                 Ok(Ok(Err(e))) => e,
                 _ => "the holder did not answer".into(),
             };
-            Err(RpcError::new("spawn_failed", error, "check the program name and cwd"))
+            // The holder names the missing side; the hint follows it.
+            let hint = if error.starts_with("cannot start folder ") {
+                "check the cwd"
+            } else if error.starts_with("cannot start \"") {
+                "check the program name"
+            } else {
+                "check the program name and cwd"
+            };
+            Err(RpcError::new("spawn_failed", error, hint))
         }
     }
 }
