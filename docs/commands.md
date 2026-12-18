@@ -50,6 +50,11 @@ Sharing
   share extend <id> [--by 1h] keep a live share going (expired is dead)
   share revoke <id>           close the endpoint, cut its guests
   share pointer <id> <x> <y>  host pointer presence (never program input)
+  share pairing <id> [--source-ip <ip>]
+                              4-digit code once: bound share/IP/mode, 5m, one-time
+  share pair <invite> <code>  guest exchanges code for a token and joins
+                              (local: --endpoint <path> --pairing <id>)
+  share pairing-revoke <id>   cancel a live pairing code
 
 No terminal
   exec [--on m] <cmd>         run it, print exactly what it wrote, exit with its code
@@ -639,13 +644,16 @@ Share a terminal observe-only: a scoped endpoint guests join with a token
 Usage: hc share [OPTIONS] <COMMAND>
 
 Commands:
-  create   Share one terminal observe-only: prints the endpoint and the guest token (shown once)
-  ls       List live shares, their guests and time left
-  revoke   Revoke a share: its endpoint closes and its guests are cut. Other shares are uninterrupted
-  join     Join a LAN share from its invite: verifies the certificate fingerprint, then shows the grant and the shared terminal
-  pointer  Publish the host pointer on a share (presence only, never input to the program). Not publishing is the opt-out; --clear removes it
-  extend   Extend a live share's expiry (before it expires; expired is dead)
-  help     Print this message or the help of the given subcommand(s)
+  create          Share one terminal observe-only: prints the endpoint and the guest token (shown once)
+  ls              List live shares, their guests and time left
+  revoke          Revoke a share: its endpoint closes and its guests are cut. Other shares are uninterrupted
+  join            Join a LAN share from its invite: verifies the certificate fingerprint, then shows the grant and the shared terminal
+  pointer         Publish the host pointer on a share (presence only, never input to the program). Not publishing is the opt-out; --clear removes it
+  pairing         Create a 4-digit pairing code for a live share: bound to the share, guest source IP, mode and 5 minutes, one-time. Prints the code once; the guest exchanges it for a normal token
+  pairing-revoke  Cancel a live pairing code. The share stays up
+  pair            Pair with a 4-digit code: exchange it (LAN invite, fingerprint verified first, or local endpoint) for a guest token and join
+  extend          Extend a live share's expiry (before it expires; expired is dead)
+  help            Print this message or the help of the given subcommand(s)
 
 Options:
       --json  JSON output even in a terminal
@@ -709,6 +717,57 @@ Options:
 List live shares, their guests and time left
 
 Usage: hc share ls [OPTIONS]
+
+Options:
+      --json  JSON output even in a terminal
+  -h, --help  Print help
+```
+
+## hc share pair
+
+```text
+Pair with a 4-digit code: exchange it (LAN invite, fingerprint verified first, or local endpoint) for a guest token and join
+
+Usage: hc share pair [OPTIONS] <INVITE> [CODE]
+
+Arguments:
+  <INVITE>  The hc-share-pair://… invite (no secret) — or, with --endpoint/--pairing for a local share, the code itself
+  [CODE]    The 4-digit code the host gave you (a secret, one-time). Omit only in the --endpoint form, where it comes first
+
+Options:
+      --endpoint <ENDPOINT>  Local share endpoint socket (instead of a LAN invite)
+      --json                 JSON output even in a terminal
+      --pairing <PAIRING>    Pairing id (with --endpoint)
+  -h, --help                 Print help
+```
+
+## hc share pairing
+
+```text
+Create a 4-digit pairing code for a live share: bound to the share, guest source IP, mode and 5 minutes, one-time. Prints the code once; the guest exchanges it for a normal token
+
+Usage: hc share pairing [OPTIONS] <ID>
+
+Arguments:
+  <ID>  The share id, or an unambiguous prefix
+
+Options:
+      --json                   JSON output even in a terminal
+      --label <LABEL>          Label for the minted guest token [default: guest]
+      --mode <MODE>            view or pointer (default: the share's mode, never above it)
+      --source-ip <SOURCE_IP>  Guest source IP the code is bound to (LAN). Omit to bind the local endpoint only
+  -h, --help                   Print help
+```
+
+## hc share pairing-revoke
+
+```text
+Cancel a live pairing code. The share stays up
+
+Usage: hc share pairing-revoke [OPTIONS] <PAIRING>
+
+Arguments:
+  <PAIRING>  The pairing id, or an unambiguous prefix
 
 Options:
       --json  JSON output even in a terminal
