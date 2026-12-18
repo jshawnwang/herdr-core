@@ -44,6 +44,44 @@ pub(super) enum ShareCmd {
         #[arg(long)]
         clear: bool,
     },
+    /// Create a 4-digit pairing code for a live share: bound to the
+    /// share, guest source IP, mode and 5 minutes, one-time. Prints
+    /// the code once; the guest exchanges it for a normal token.
+    Pairing {
+        /// The share id, or an unambiguous prefix.
+        id: String,
+        /// Label for the minted guest token.
+        #[arg(long, default_value = "guest")]
+        label: String,
+        /// view or pointer (default: the share's mode, never above it).
+        #[arg(long)]
+        mode: Option<String>,
+        /// Guest source IP the code is bound to (LAN). Omit to bind
+        /// the local endpoint only.
+        #[arg(long)]
+        source_ip: Option<String>,
+    },
+    /// Cancel a live pairing code. The share stays up.
+    PairingRevoke {
+        /// The pairing id, or an unambiguous prefix.
+        pairing: String,
+    },
+    /// Pair with a 4-digit code: exchange it (LAN invite, fingerprint
+    /// verified first, or local endpoint) for a guest token and join.
+    Pair {
+        /// The hc-share-pair://… invite (no secret) — or, with
+        /// --endpoint/--pairing for a local share, the code itself.
+        invite: String,
+        /// The 4-digit code the host gave you (a secret, one-time).
+        /// Omit only in the --endpoint form, where it comes first.
+        code: Option<String>,
+        /// Local share endpoint socket (instead of a LAN invite).
+        #[arg(long)]
+        endpoint: Option<String>,
+        /// Pairing id (with --endpoint).
+        #[arg(long)]
+        pairing: Option<String>,
+    },
     /// Extend a live share's expiry (before it expires; expired is dead).
     Extend {
         /// The share id, or an unambiguous prefix.
@@ -123,15 +161,29 @@ fn describe_share(share: &Value) -> String {
         Some(addr) => format!("  lan {addr}"),
         None => String::new(),
     };
+    let pairings: Vec<String> = share["pairings"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|p| {
+            format!(
+                "{}:{}@{}",
+                p["label"].as_str().unwrap_or("?"),
+                p["id"].as_str().unwrap_or("?"),
+                p["source_ip"].as_str().unwrap_or("local")
+            )
+        })
+        .collect();
     format!(
-        "{}  one {}  {}  {}  endpoint {}{}  guests {}",
+        "{}  one {}  {}  {}  endpoint {}{}  guests {}{}",
         share["id"].as_str().unwrap_or("?"),
         share["terminal"].as_str().unwrap_or("?"),
         share["mode"].as_str().unwrap_or("?"),
         remaining(share),
         share["endpoint"].as_str().unwrap_or("?"),
         lan,
-        if guests.is_empty() { "-".into() } else { guests.join(",") }
+        if guests.is_empty() { "-".into() } else { guests.join(",") },
+        if pairings.is_empty() { String::new() } else { format!("  pairings {}", pairings.join(",")) }
     )
 }
 
@@ -234,6 +286,84 @@ pub(super) fn share(action: ShareCmd, call: impl Fn(&str, Value) -> Result<Value
                 if r["emitted"] == false { " (coalesced)" } else { "" }
             );
             Out { json: r, human }
+        }
+        ShareCmd::Pairing { id, label, mode, source_ip } => {
+            let r = call(
+                "share.pairing_create",
+                json!({"share": id, "label": label, "mode": mode, "source_ip": source_ip}),
+            )?;
+            let pairing = &r["pairing"];
+            let mut human = format!(
+                "pairing code for {} (shown once, 5 minutes, one-time): {}\nbound to share {} mode {} source {}",
+                pairing["label"].as_str().unwrap_or("guest"),
+                r["code"].as_str().unwrap_or("????"),
+                pairing["share"].as_str().unwrap_or("?"),
+                pairing["mode"].as_str().unwrap_or("?"),
+                pairing["source_ip"].as_str().unwrap_or("local endpoint"),
+            );
+            if let Some(invite) = r["invite"].as_str() {
+                human.push_str(&format!(
+                    "\npairing invite (no secret; send the code separately): {invite}\nguest: hc share pair '<invite>' <code>"
+                ));
+            } else {
+                human.push_str(&format!(
+                    "\nguest: hc share pair --endpoint {} --pairing {} <code>",
+                    r["endpoint"].as_str().unwrap_or("?"),
+                    pairing["id"].as_str().unwrap_or("?")
+                ));
+            }
+            Out { json: r, human }
+        }
+        ShareCmd::PairingRevoke { pairing } => {
+            let r = call("share.pairing_revoke", json!({"pairing": pairing}))?;
+            let human = format!("pairing {} cancelled", r["revoked"]["id"].as_str().unwrap_or("?"));
+            Out { json: r, human }
+        }
+        ShareCmd::Pair { invite, code, endpoint, pairing } => {
+            // Client-side only: fingerprint verified before the code
+            // is sent (LAN); the code alone joins nothing.
+            let paired = match (endpoint, pairing, code) {
+                (None, None, Some(code)) => {
+                    let parsed = crate::share_lan::parse_pairing_invite(&invite)?;
+                    crate::share_lan::pair_lan(&parsed, &code)?
+                }
+                (Some(endpoint), Some(pairing), None) => {
+                    crate::share_lan::pair_local(std::path::Path::new(&endpoint), &pairing, &invite)?
+                }
+                _ => {
+                    return Err(RpcError::new(
+                        "usage",
+                        "pair needs a pairing invite, or --endpoint with --pairing",
+                        "hc share pair '<hc-share-pair://…>' <code>",
+                    ));
+                }
+            };
+            let grant = &paired.joined.hello["share"];
+            let rows: Vec<String> = paired.joined.terminals["terminals"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|t| {
+                    format!(
+                        "{}  {}  {}",
+                        t["address"].as_str().unwrap_or("?"),
+                        t["state"].as_str().unwrap_or("?"),
+                        t["title"].as_str().unwrap_or("")
+                    )
+                })
+                .collect();
+            let human = format!(
+                "paired and joined share {} ({} mode, terminal {})\ntoken (shown once): {}\n{}",
+                grant["id"].as_str().unwrap_or("?"),
+                grant["mode"].as_str().unwrap_or("?"),
+                grant["terminal"].as_str().unwrap_or("?"),
+                paired.token,
+                if rows.is_empty() { "no terminals visible".into() } else { rows.join("\n") }
+            );
+            Out {
+                json: json!({"token": paired.token, "hello": paired.joined.hello, "terminals": paired.joined.terminals}),
+                human,
+            }
         }
         ShareCmd::Extend { id, by } => {
             let r = call("share.extend", json!({"id": id, "by_seconds": duration_seconds(&by)?}))?;
