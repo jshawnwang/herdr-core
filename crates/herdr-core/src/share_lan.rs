@@ -203,58 +203,158 @@ pub struct Joined {
 /// A fingerprint mismatch fails the TLS handshake, so the token never
 /// leaves this process toward the wrong listener.
 pub fn join(invite: &Invite) -> Result<Joined, RpcError> {
-    let unreachable = |e: io::Error| {
-        RpcError::new(
-            "unavailable",
-            format!("cannot reach the share at {}: {e}", invite.addr),
-            "same LAN/VLAN/VPN as the host? AP client isolation and firewalls can block this; the invite goes stale if the host IP changed",
-        )
-    };
-    let sock = TcpStream::connect_timeout(&invite.addr, Duration::from_secs(5)).map_err(unreachable)?;
-    sock.set_read_timeout(Some(Duration::from_secs(10))).map_err(unreachable)?;
-    sock.set_write_timeout(Some(Duration::from_secs(10))).map_err(unreachable)?;
-    let server_name = ServerName::IpAddress(invite.addr.ip().into());
-    let conn = rustls::ClientConnection::new(client_config(invite.fingerprint).map_err(unreachable)?, server_name)
-        .map_err(|e| RpcError::new("unavailable", format!("TLS setup failed: {e}"), ""))?;
-    let mut tls = rustls::StreamOwned::new(conn, sock);
-    // Drive the handshake to completion before writing anything: this is
-    // where the fingerprint is checked.
-    tls.conn.complete_io(&mut tls.sock).map_err(|e| {
-        RpcError::new(
-            "denied",
-            format!("TLS handshake with {} failed: {e}", invite.addr),
-            "the listener's certificate does not match the invite fingerprint (wrong share, or someone in the middle); no token was sent",
-        )
-    })?;
-    let mut reader = BufReader::new(tls);
-    let mut call = |id: u64, method: &str, params: serde_json::Value| -> Result<serde_json::Value, RpcError> {
-        let request = serde_json::json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
-        reader.get_mut().write_all(format!("{request}\n").as_bytes()).map_err(unreachable)?;
-        reader.get_mut().flush().map_err(unreachable)?;
-        let mut line = String::new();
-        if reader.read_line(&mut line).map_err(unreachable)? == 0 {
-            return Err(RpcError::new(
-                "unavailable",
-                "the share closed the connection",
-                "it may have expired or been revoked",
-            ));
-        }
-        let reply: serde_json::Value = serde_json::from_str(&line)
-            .map_err(|_| RpcError::new("unavailable", "the share sent an unreadable reply", ""))?;
-        if let Some(error) = reply.get("error").filter(|e| !e.is_null()) {
-            let message = error["message"].as_str().unwrap_or("denied").to_string();
-            let hint = error["hint"].as_str().unwrap_or_default().to_string();
-            return Err(RpcError::new("denied", message, hint));
-        }
-        Ok(reply["result"].clone())
-    };
-    let hello = call(1, "hello", serde_json::json!({"share_token": invite.token, "framed": false}))?;
-    let terminals = call(2, "terminal.list", serde_json::json!({}))?;
-    // Best-effort clean close; the share does not depend on it.
+    let mut reader = tls_reader(invite.addr, invite.fingerprint)?;
+    let hello = rpc(&mut reader, 1, "hello", serde_json::json!({"share_token": invite.token, "framed": false}))?;
+    let terminals = rpc(&mut reader, 2, "terminal.list", serde_json::json!({}))?;
     reader.get_mut().conn.send_close_notify();
     let mut sink = [0u8; 64];
     let _ = reader.read(&mut sink);
     Ok(Joined { hello, terminals })
+}
+
+/// A parsed `hc-share-pair://` pairing invite. No secret inside: it
+/// names the listener, share, pairing and certificate fingerprint.
+/// The 4-digit code is the secret and travels separately (spoken,
+/// shown on the host screen), never inside this string.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PairingInvite {
+    pub addr: SocketAddr,
+    pub share_id: String,
+    pub fingerprint: [u8; 32],
+    pub pairing_id: String,
+}
+
+pub fn pairing_invite_string(addr: SocketAddr, share_id: &str, fingerprint: &[u8; 32], pairing_id: &str) -> String {
+    format!("hc-share-pair://{addr}/{share_id}?fp={}&pairing={pairing_id}", fingerprint_hex(fingerprint))
+}
+
+pub fn parse_pairing_invite(text: &str) -> Result<PairingInvite, RpcError> {
+    let bad = || {
+        RpcError::new(
+            "usage",
+            "not an hc-share-pair invite",
+            "paste the whole hc-share-pair://… invite the host gave you, then the 4-digit code",
+        )
+    };
+    let rest = text.trim().strip_prefix("hc-share-pair://").ok_or_else(bad)?;
+    let (authority, rest) = rest.split_once('/').ok_or_else(bad)?;
+    let addr: SocketAddr = authority.parse().map_err(|_| bad())?;
+    let (share_id, query) = rest.split_once('?').ok_or_else(bad)?;
+    let valid_id = |id: &str| !id.is_empty() && id.len() <= 64 && id.chars().all(|c| c.is_ascii_alphanumeric());
+    if !valid_id(share_id) {
+        return Err(bad());
+    }
+    let (mut fp, mut pairing) = (None, None);
+    for pair in query.split('&') {
+        match pair.split_once('=') {
+            Some(("fp", value)) => fp = parse_fingerprint(value),
+            Some(("pairing", value)) if valid_id(value) => pairing = Some(value.to_string()),
+            _ => return Err(bad()),
+        }
+    }
+    Ok(PairingInvite {
+        addr,
+        share_id: share_id.to_string(),
+        fingerprint: fp.ok_or_else(bad)?,
+        pairing_id: pairing.ok_or_else(bad)?,
+    })
+}
+
+fn rpc<S: Read + Write>(
+    reader: &mut BufReader<S>,
+    id: u64,
+    method: &str,
+    params: serde_json::Value,
+) -> Result<serde_json::Value, RpcError> {
+    let unavailable = |e: io::Error| RpcError::new("unavailable", format!("share connection failed: {e}"), "");
+    let request = serde_json::json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+    reader.get_mut().write_all(format!("{request}\n").as_bytes()).map_err(unavailable)?;
+    reader.get_mut().flush().map_err(unavailable)?;
+    let mut line = String::new();
+    if reader.read_line(&mut line).map_err(unavailable)? == 0 {
+        return Err(RpcError::new(
+            "unavailable",
+            "the share closed the connection",
+            "it may have expired or been revoked",
+        ));
+    }
+    let reply: serde_json::Value = serde_json::from_str(&line)
+        .map_err(|_| RpcError::new("unavailable", "the share sent an unreadable reply", ""))?;
+    if let Some(error) = reply.get("error").filter(|e| !e.is_null()) {
+        return Err(RpcError::new(
+            "denied",
+            error["message"].as_str().unwrap_or("denied").to_string(),
+            error["hint"].as_str().unwrap_or_default().to_string(),
+        ));
+    }
+    Ok(reply["result"].clone())
+}
+
+/// TLS to a share listener with the invite fingerprint pinned; the
+/// handshake completes (and the fingerprint verifies) before the
+/// caller writes anything — token or pairing code alike.
+fn tls_reader(
+    addr: SocketAddr,
+    fingerprint: [u8; 32],
+) -> Result<BufReader<rustls::StreamOwned<rustls::ClientConnection, TcpStream>>, RpcError> {
+    let unreachable = |e: io::Error| {
+        RpcError::new(
+            "unavailable",
+            format!("cannot reach the share at {addr}: {e}"),
+            "same LAN/VLAN/VPN as the host? AP client isolation and firewalls can block this; the invite goes stale if the host IP changed",
+        )
+    };
+    let sock = TcpStream::connect_timeout(&addr, Duration::from_secs(5)).map_err(unreachable)?;
+    sock.set_read_timeout(Some(Duration::from_secs(10))).map_err(unreachable)?;
+    sock.set_write_timeout(Some(Duration::from_secs(10))).map_err(unreachable)?;
+    let server_name = ServerName::IpAddress(addr.ip().into());
+    let conn = rustls::ClientConnection::new(client_config(fingerprint).map_err(unreachable)?, server_name)
+        .map_err(|e| RpcError::new("unavailable", format!("TLS setup failed: {e}"), ""))?;
+    let mut tls = rustls::StreamOwned::new(conn, sock);
+    tls.conn.complete_io(&mut tls.sock).map_err(|e| {
+        RpcError::new(
+            "denied",
+            format!("TLS handshake with {addr} failed: {e}"),
+            "the listener's certificate does not match the invite fingerprint (wrong share, or someone in the middle); no secret was sent",
+        )
+    })?;
+    Ok(BufReader::new(tls))
+}
+
+/// What a successful pairing exchange observed, plus the minted token.
+pub struct Paired {
+    pub token: String,
+    pub joined: Joined,
+}
+
+/// `hc share pair` (LAN): verify the fingerprint in the TLS handshake,
+/// then exchange the 4-digit code for a normal guest token and join
+/// with it on the same connection. The code never leaves this process
+/// toward an unverified listener.
+pub fn pair_lan(invite: &PairingInvite, code: &str) -> Result<Paired, RpcError> {
+    let mut reader = tls_reader(invite.addr, invite.fingerprint)?;
+    let exchanged =
+        rpc(&mut reader, 1, "share.pairing_exchange", serde_json::json!({"pairing": invite.pairing_id, "code": code}))?;
+    let token = exchanged["token"].as_str().unwrap_or_default().to_string();
+    let hello = rpc(&mut reader, 2, "hello", serde_json::json!({"share_token": token, "framed": false}))?;
+    let terminals = rpc(&mut reader, 3, "terminal.list", serde_json::json!({}))?;
+    reader.get_mut().conn.send_close_notify();
+    Ok(Paired { token, joined: Joined { hello, terminals } })
+}
+
+/// `hc share pair` (local endpoint): exchange on the share's local
+/// socket, where the binding source is the local endpoint itself.
+pub fn pair_local(endpoint: &std::path::Path, pairing_id: &str, code: &str) -> Result<Paired, RpcError> {
+    let stream = crate::platform::connect(endpoint).map_err(|e| {
+        RpcError::new("unavailable", format!("cannot reach the share endpoint {}: {e}", endpoint.display()), "")
+    })?;
+    let mut reader = BufReader::new(stream);
+    let exchanged =
+        rpc(&mut reader, 1, "share.pairing_exchange", serde_json::json!({"pairing": pairing_id, "code": code}))?;
+    let token = exchanged["token"].as_str().unwrap_or_default().to_string();
+    let hello = rpc(&mut reader, 2, "hello", serde_json::json!({"share_token": token, "framed": false}))?;
+    let terminals = rpc(&mut reader, 3, "terminal.list", serde_json::json!({}))?;
+    Ok(Paired { token, joined: Joined { hello, terminals } })
 }
 
 #[cfg(test)]
@@ -280,6 +380,25 @@ mod tests {
             "hc-share://192.168.1.20:51234/../etc?fp=00&token=x",
         ] {
             assert!(parse_invite(junk).is_err(), "{junk}");
+        }
+    }
+
+    #[test]
+    fn pairing_invite_round_trips_without_a_secret() {
+        let fp = [9u8; 32];
+        let text = pairing_invite_string("192.168.1.20:51234".parse().unwrap(), "abc123", &fp, "pair42");
+        assert!(!text.contains("token"), "no secret in a pairing invite: {text}");
+        let parsed = parse_pairing_invite(&text).unwrap();
+        assert_eq!(parsed.share_id, "abc123");
+        assert_eq!(parsed.pairing_id, "pair42");
+        assert_eq!(parsed.fingerprint, fp);
+        for junk in [
+            "",
+            "hc-share://192.168.1.20:51234/abc123?fp=00&token=x",
+            "hc-share-pair://192.168.1.20:51234/abc123?fp=00",
+            "hc-share-pair://192.168.1.20:51234/abc123?fp=00&pairing=x&token=y",
+        ] {
+            assert!(parse_pairing_invite(junk).is_err(), "{junk}");
         }
     }
 

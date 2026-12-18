@@ -28,6 +28,7 @@ pub const FEATURES: &[&str] = &[
     crate::network::FEATURE,
     crate::share::FEATURE,
     crate::share::POINTER_FEATURE,
+    crate::share::PAIRING_FEATURE,
 ];
 
 pub const FINISHED_LINES: usize = 1000;
@@ -72,6 +73,10 @@ pub struct Call<'a> {
     /// Who this connection is: local full access, a machine callback, or a
     /// share guest with an observe-only grant.
     pub principal: crate::share::Principal,
+    /// The share endpoint this connection arrived on, if any, and its
+    /// source IP (LAN peer; None = local socket). Pairing exchange is
+    /// bound to both; params cannot widen either.
+    pub share_endpoint: Option<(String, Option<std::net::IpAddr>)>,
 }
 
 impl std::ops::Deref for Call<'_> {
@@ -233,6 +238,15 @@ methods! { Ctx<'_>;
     "share.extend" => share_extend, ShareExtendParams => ShareExtendResult,
         "Extend a live share's expiry by by_seconds, before it expires. An expired share is dead forever and cannot be extended. Local only.",
         errors ["invalid_params", "not_found", "denied"];
+    "share.pairing_create" => share_pairing_create, SharePairingCreateParams => SharePairingCreateResult,
+        "Create a 4-digit pairing code for a live share: bound to the share, source IP (or local endpoint), mode and 5-minute expiry, one-time, 5 wrong codes invalidate. Returns the code once; core keeps only a salted verifier. Local only.",
+        errors ["invalid_params", "not_found", "denied"];
+    "share.pairing_revoke" => share_pairing_revoke, SharePairingRevokeParams => SharePairingRevokeResult,
+        "Cancel a live pairing code by id or prefix. The share and its guests stay up. Local only.",
+        errors ["invalid_params", "not_found", "denied"];
+    "share.pairing_exchange" => share_pairing_exchange, SharePairingExchangeParams => SharePairingExchangeResult,
+        "On a share endpoint only: exchange a 4-digit pairing code once for a normal per-guest token. Bound to that share and the connection source; the code alone cannot attach, list or point. Cross-share/cross-source/expired/used codes are denied.",
+        errors ["invalid_params", "denied"];
     "share.pointer" => share_pointer, SharePointerParams => SharePointerResult,
         "Pointer presence on a share: move/ping/highlight/clear in cell coordinates, relayed as pointer events to that share's guests and the host. Presence only, never program input. Pointer-mode guests and the host (naming the share) may publish; view guests are denied.",
         errors ["invalid_params", "not_found", "denied", "unavailable"];
@@ -282,6 +296,7 @@ async fn hello(core: Ctx<'_>, p: HelloParams) -> Result<HelloResult, RpcError> {
                 "resize_notifications",
                 crate::share::FEATURE,
                 crate::share::POINTER_FEATURE,
+                crate::share::PAIRING_FEATURE,
             ]
             .iter()
             .map(|m| m.to_string())
@@ -1170,6 +1185,20 @@ fn share_info(core: &Core, share: &crate::share::Share) -> ShareInfo {
                 joins: g.joins,
             })
             .collect(),
+        pairings: core.lock().shares.pairings_for(&share.id).iter().map(pairing_info).collect(),
+    }
+}
+
+fn pairing_info(pairing: &crate::share::Pairing) -> SharePairingInfo {
+    SharePairingInfo {
+        id: pairing.id.clone(),
+        share: pairing.share_id.clone(),
+        label: pairing.label.clone(),
+        mode: pairing.mode.as_str().into(),
+        source_ip: pairing.source_ip.map(|ip| ip.to_string()),
+        expires_ms: pairing.expires_ms,
+        remaining_ms: pairing.remaining_ms(),
+        attempts_left: pairing.attempts_left(),
     }
 }
 
@@ -1303,6 +1332,115 @@ async fn share_extend(core: Ctx<'_>, p: ShareExtendParams) -> Result<ShareExtend
 /// opt-out). View guests are denied honestly. The event relays to that
 /// share's guests and host subscribers only, and never reaches the
 /// program: no input path is touched here.
+async fn share_pairing_create(
+    core: Ctx<'_>,
+    p: SharePairingCreateParams,
+) -> Result<SharePairingCreateResult, RpcError> {
+    require_share_host(core)?;
+    let label = p.label.as_deref().unwrap_or("guest");
+    if label.is_empty() || label.len() > 64 || label.chars().any(char::is_control) {
+        return Err(RpcError::invalid_params("label must be 1-64 printable characters"));
+    }
+    let mode = p.mode.as_deref().map(crate::share::Mode::parse).transpose()?;
+    let source_ip = p
+        .source_ip
+        .as_deref()
+        .map(|text| {
+            text.parse::<std::net::IpAddr>()
+                .map_err(|_| RpcError::invalid_params(format!("source_ip must be an IP address, not {text:?}")))
+        })
+        .transpose()?;
+    if source_ip.is_some_and(|ip| ip.is_unspecified()) {
+        return Err(RpcError::invalid_params("source_ip must name the guest's IP, not 0.0.0.0/::"));
+    }
+    if p.guest_ttl_seconds.is_some_and(|secs| secs == 0 || secs > 604_800) {
+        return Err(RpcError::invalid_params("guest_ttl_seconds must be 1..=604800"));
+    }
+    // The shared terminal must still be live; a code for a dead pane
+    // would mint a token for nothing.
+    {
+        let st = core.lock();
+        let share = st
+            .shares
+            .list_peek()
+            .into_iter()
+            .find(|s| s.id == p.share || s.id.starts_with(&p.share))
+            .ok_or_else(|| RpcError::new("not_found", format!("no share {:?}", p.share), "hc share ls"))?;
+        let crate::share::Scope::One { terminal: id, created_ms, .. } = &share.scope;
+        if !st.reg.terminals.get(id).is_some_and(|t| t.is_live() && t.created_ms == *created_ms) {
+            return Err(RpcError::new("denied", "the shared terminal has ended; this share is over", ""));
+        }
+    }
+    let (share, pairing, code) = core.lock().shares.pairing_create(
+        &p.share,
+        label,
+        mode,
+        source_ip,
+        p.guest_ttl_seconds,
+        p.ttl_seconds,
+        now_ms(),
+    )?;
+    let info = share_info(core, &share);
+    let invite = info
+        .lan
+        .as_ref()
+        .map(|lan| format!("hc-share-pair://{}/{}?fp={}&pairing={}", lan.addr, share.id, lan.fingerprint, pairing.id));
+    Ok(SharePairingCreateResult { pairing: pairing_info(&pairing), code, invite, endpoint: info.endpoint })
+}
+
+async fn share_pairing_revoke(
+    core: Ctx<'_>,
+    p: SharePairingRevokeParams,
+) -> Result<SharePairingRevokeResult, RpcError> {
+    require_share_host(core)?;
+    let pairing = core.lock().shares.pairing_revoke(&p.pairing)?;
+    Ok(SharePairingRevokeResult { revoked: pairing_info(&pairing) })
+}
+
+/// Pairing exchange: only on that share's endpoint, only as the
+/// `Pairing` principal (code alone), bound to the connection source.
+/// Success mints a normal per-guest token; this connection stays
+/// unauthenticated until hello with that token.
+async fn share_pairing_exchange(
+    core: Ctx<'_>,
+    p: SharePairingExchangeParams,
+) -> Result<SharePairingExchangeResult, RpcError> {
+    let (endpoint_share, source_ip) = core.share_endpoint.clone().ok_or_else(|| {
+        RpcError::new("denied", "pairing codes exchange on the share endpoint, not the main endpoint", "")
+    })?;
+    if !matches!(core.principal, crate::access::Principal::Pairing { .. }) {
+        return Err(RpcError::new("denied", "already joined this share", ""));
+    }
+    // Pane-exit closes the code even before the sweep runs.
+    {
+        let st = core.lock();
+        if let Some(share) = st.shares.get(&endpoint_share) {
+            let crate::share::Scope::One { terminal: id, created_ms, .. } = &share.scope;
+            if !st.reg.terminals.get(id).is_some_and(|t| t.is_live() && t.created_ms == *created_ms) {
+                drop(st);
+                core.lock().shares.remove(&endpoint_share);
+                crate::server::close_share(core.core, &endpoint_share, "shared terminal ended");
+                return Err(RpcError::new("denied", "the shared terminal has ended; this share is over", ""));
+            }
+        }
+    }
+    let (share, guest, token) =
+        core.lock().shares.pairing_exchange(&endpoint_share, &p.pairing, &p.code, source_ip, now_ms())?;
+    let grant = crate::share::Grant {
+        share_id: share.id.clone(),
+        token_id: guest.id.clone(),
+        label: guest.label.clone(),
+        scope: share.scope.clone(),
+        mode: guest.mode,
+        expires_ms: match (share.expires_ms, guest.expires_ms) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        },
+        whois: None,
+    };
+    Ok(SharePairingExchangeResult { share: grant_info(core, &grant), token })
+}
+
 async fn share_pointer(core: Ctx<'_>, p: SharePointerParams) -> Result<SharePointerResult, RpcError> {
     let (share_id, token_id, label, host) = match core.principal.grant() {
         Some(grant) => {

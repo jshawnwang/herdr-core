@@ -126,6 +126,9 @@ hc share ls                                            # live shares, guests, ti
 hc share extend <id> --by 1h                           # only before expiry
 hc share revoke <id>                                   # endpoint closes, guests cut
 hc share pointer <id> <x> <y> [--ping|--to x,y|--clear]  # host pointer presence
+hc share pairing <id> --label alice --source-ip 192.168.1.50  # 4-digit code once, 5m, one-time
+hc share pair 'hc-share-pair://192.168.1.20:51234/<id>?fp=<fp>&pairing=<pid>' 1234  # guest exchanges code
+hc share pairing-revoke <pairing>                      # cancel a live code
 ```
 
 Pointer mode (`--mode pointer`) adds presence: the guest publishes
@@ -137,6 +140,16 @@ forwarded to the program as mouse input. View guests cannot publish.
 The host publishes its own pointer per share with `hc share pointer`;
 not publishing is the opt-out. `events.subscribe` carries a fresh
 presence snapshot in scope.
+
+Pairing is the easy-join bootstrap, not a second token: the host
+creates a 4-digit code bound to one share, the guest's source IP (or
+the local endpoint), mode and a 5-minute expiry; the guest exchanges
+it once — over LAN only after the TLS fingerprint verifies — for a
+normal per-guest token. The code alone cannot attach, list or point;
+5 wrong codes invalidate it, replay/cross-share/cross-IP are denied,
+and revoke/expiry/pane-exit kill it. Core keeps only a salted
+verifier in memory; the code is never logged or listed. The pairing
+invite carries no secret — send the code separately.
 
 Many shares can run at once (different panes to different people, or the
 same pane to several guests); each is isolated with its own token, mode
