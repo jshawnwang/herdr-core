@@ -1083,6 +1083,8 @@ pub struct ShareInfo {
     pub joins: u64,
     /// Live guest tokens under this share (metadata only).
     pub guests: Vec<ShareGuestInfo>,
+    /// Live pairing codes under this share (metadata only, never codes).
+    pub pairings: Vec<SharePairingInfo>,
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -1194,4 +1196,86 @@ pub struct SharePointerResult {
     pub x2: Option<u16>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub y2: Option<u16>,
+}
+
+/// Create a 4-digit pairing code for a live share. Local host only.
+/// The code exchanges once, within 5 minutes, from the bound source,
+/// for a normal per-guest token. It is not a token and grants nothing
+/// by itself.
+#[derive(Deserialize, JsonSchema)]
+pub struct SharePairingCreateParams {
+    /// The share id, or an unambiguous prefix of it.
+    pub share: String,
+    /// Label for the minted guest token (default "guest").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    /// "view" or "pointer"; default the share's mode, never above it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    /// Bound guest source IP for LAN exchange. Omit to bind the code
+    /// to the local share endpoint only (LAN sources then denied).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_ip: Option<String>,
+    /// Own expiry for the minted guest token; null dies with the share.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guest_ttl_seconds: Option<u64>,
+    /// Code lifetime, at most 300 (default 300). Shorter only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl_seconds: Option<u64>,
+}
+
+/// One live pairing code as the host sees it. Never carries the code.
+#[derive(Serialize, JsonSchema, Clone)]
+pub struct SharePairingInfo {
+    pub id: String,
+    pub share: String,
+    pub label: String,
+    pub mode: String,
+    /// Bound source IP; null means the local endpoint only.
+    pub source_ip: Option<String>,
+    pub expires_ms: u64,
+    pub remaining_ms: u64,
+    pub attempts_left: u8,
+}
+
+#[derive(Serialize, JsonSchema)]
+pub struct SharePairingCreateResult {
+    pub pairing: SharePairingInfo,
+    /// The 4-digit code, shown once. Core keeps only a salted verifier.
+    pub code: String,
+    /// LAN only: pairing invite (`hc-share-pair://…`, no secret: it
+    /// names the listener, share, pairing and certificate fingerprint;
+    /// the code is the secret and travels separately).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub invite: Option<String>,
+    /// The share endpoint for local exchange.
+    pub endpoint: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct SharePairingRevokeParams {
+    /// The pairing id, or an unambiguous prefix of it.
+    pub pairing: String,
+}
+
+#[derive(Serialize, JsonSchema)]
+pub struct SharePairingRevokeResult {
+    pub revoked: SharePairingInfo,
+}
+
+/// Exchange a pairing code on that share's endpoint. The endpoint and
+/// the connection's source IP are the binding; params cannot widen it.
+#[derive(Deserialize, JsonSchema)]
+pub struct SharePairingExchangeParams {
+    /// The pairing id from the pairing invite.
+    pub pairing: String,
+    /// The 4-digit code the host gave you (a secret, one-time).
+    pub code: String,
+}
+
+#[derive(Serialize, JsonSchema)]
+pub struct SharePairingExchangeResult {
+    pub share: ShareGrantInfo,
+    /// The minted normal per-guest capability token, shown once.
+    pub token: String,
 }
