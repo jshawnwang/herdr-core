@@ -233,6 +233,19 @@ fn spawn_failure_is_reported_and_leaves_nothing_running() {
     let (code, err) = s.err(&["run", "--bg", "/no/such/program"]);
     assert_eq!(err["error"]["kind"], "spawn_failed");
     assert_eq!(code, 1);
+    // A missing program names the program; the hint points there too.
+    let message = err["error"]["message"].as_str().unwrap();
+    assert!(message.starts_with("cannot start \"/no/such/program\":"), "{message}");
+    assert_eq!(err["error"]["hint"], "check the program name");
+
+    // An existing program in a missing folder names the folder, not the program.
+    let missing = s.root.join("no-such-folder");
+    let (code, err) = s.err(&["run", "--bg", "--cwd", missing.to_str().unwrap(), "/bin/sh"]);
+    assert_eq!(err["error"]["kind"], "spawn_failed");
+    assert_eq!(code, 1);
+    let message = err["error"]["message"].as_str().unwrap();
+    assert!(message.starts_with(&format!("cannot start folder {}:", missing.display())), "{message}");
+    assert_eq!(err["error"]["hint"], "check the cwd");
     assert_eq!(s.json(&["ls", "--all"])["terminals"].as_array().unwrap().len(), 0);
 }
 

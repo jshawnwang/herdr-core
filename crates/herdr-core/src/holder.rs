@@ -381,11 +381,23 @@ impl Holder {
                 ),
             );
         }
+        // A missing folder and a missing program both fail with ENOENT; name
+        // the side that is actually missing, like the exec path does.
+        let program = spec.argv.first().map_or("", |s| s.as_str());
         let started = platform::spawn_pty(&spec.argv, &spec.env, &spec.cwd, spec.cols, spec.rows)
-            .and_then(|(pty, child)| Ok((pty.reader()?, pty.writer()?, pty, child)));
+            .map_err(|e| {
+                if std::path::Path::new(&spec.cwd).is_dir() {
+                    format!("cannot start {program:?}: {e}")
+                } else {
+                    format!("cannot start folder {}: {e}", spec.cwd)
+                }
+            })
+            .and_then(|(pty, child)| match (pty.reader(), pty.writer()) {
+                (Ok(reader), Ok(writer)) => Ok((reader, writer, pty, child)),
+                (Err(e), _) | (_, Err(e)) => Err(format!("cannot open the terminal for {program:?}: {e}")),
+            });
         let frame = match started {
-            Err(e) => {
-                let error = format!("cannot start {:?}: {e}", spec.argv.first().map_or("", |s| s.as_str()));
+            Err(error) => {
                 let _ = writeln!(io::stderr(), "holder: {}: {error}", crate::terminals::address(id));
                 proto::json_frame(proto::SPAWN_FAILED, id, &proto::SpawnFailed { error })
             }
