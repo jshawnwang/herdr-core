@@ -100,6 +100,10 @@ fn connect_starting(paths: &Paths, explicit: bool) -> Result<Stream, RpcError> {
 
 /// Serialize client and holder starts so login hooks run once per core.
 pub(crate) fn spawn_core(paths: &Paths, explicit: bool) -> Result<Stream, RpcError> {
+    spawn_core_wait(paths, explicit, START_WAIT)
+}
+
+fn spawn_core_wait(paths: &Paths, explicit: bool, wait: Duration) -> Result<Stream, RpcError> {
     paths.create_dirs().map_err(|e| unavailable(format!("cannot start core: {e}")))?;
     let start_lock = std::fs::OpenOptions::new()
         .create(true)
@@ -115,6 +119,9 @@ pub(crate) fn spawn_core(paths: &Paths, explicit: bool) -> Result<Stream, RpcErr
         .map_err(|e| unavailable(format!("cannot open core lock: {e}")))?;
     let start = Instant::now();
     let mut starting = false;
+    // Which lock kept us waiting last, so a timeout can name it instead of
+    // reporting a generic stop/start failure with an empty core.log.
+    let mut held = "start.lock";
     loop {
         if let Ok(stream) = platform::connect(&paths.socket) {
             return Ok(stream);
@@ -127,11 +134,14 @@ pub(crate) fn spawn_core(paths: &Paths, explicit: bool) -> Result<Stream, RpcErr
         }
         // A closing connection does not mean serve has released its lock yet.
         // Starting its replacement early would make that process exit immediately.
-        if starting && platform::try_lock(&lock) {
-            break;
+        if starting {
+            if platform::try_lock(&lock) {
+                break;
+            }
+            held = "core.lock";
         }
-        if start.elapsed() > START_WAIT {
-            return Err(unavailable(format!("core did not stop or start within {} s", START_WAIT.as_secs())));
+        if start.elapsed() > wait {
+            return Err(held_lock_timeout(paths, held, wait));
         }
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -139,6 +149,28 @@ pub(crate) fn spawn_core(paths: &Paths, explicit: bool) -> Result<Stream, RpcErr
     spawn_with_environment(paths, &["serve"], "core.log", explicit)
         .map_err(|e| unavailable(format!("cannot start core: {e}")))?;
     wait_for_socket(&paths.socket, "core").map_err(unavailable)
+}
+
+/// The wait ran out with a lock held and nobody answering the socket: say
+/// which lock, and write the reason to core.log (no serve was spawned on
+/// this path, so nothing else would log it). Never suggest deleting the
+/// lock file: unlinking it while the holder lives lets a second core lock
+/// a fresh file and split the session in two.
+fn held_lock_timeout(paths: &Paths, held: &str, wait: Duration) -> RpcError {
+    let message = format!("{held} is held, but no core answered on the socket within {} s", wait.as_secs());
+    let logged = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(paths.state.join("core.log"))
+        .and_then(|mut log| writeln!(log, "core: start gave up: {message}"))
+        .is_ok();
+    let hint = if logged {
+        "the reason is in core.log in the state directory; check whether a herdr-core process is running, \
+         and do not delete the lock file"
+    } else {
+        "check whether a herdr-core process is running, and do not delete the lock file"
+    };
+    RpcError::new("unavailable", message, hint)
 }
 
 pub fn require_existing(paths: &Paths) -> Result<Stream, RpcError> {
@@ -341,4 +373,34 @@ pub fn terminal_id() -> Option<String> {
     let own_core = std::env::var_os("HC_TERMINAL_SOCKET")
         .is_none_or(|s| Paths::from_env().is_ok_and(|p| p.socket.as_os_str() == s));
     std::env::var("HC_TERMINAL_ID").ok().filter(|_| own_core)
+}
+
+#[cfg(test)]
+#[test]
+fn a_held_lock_timeout_names_the_lock_and_logs_the_reason() {
+    for held in ["start.lock", "core.lock"] {
+        let root = std::env::temp_dir().join(format!("hc-held-lock-{}-{held}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let paths = Paths {
+            socket: root.join("run/test.sock"),
+            holder_socket: root.join("run/test.holder.sock"),
+            state: root.join("state"),
+            config: root.join("config.toml"),
+        };
+        paths.create_dirs().unwrap();
+        // A holder that never serves: the lock is taken, the socket stays silent.
+        let holder =
+            std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(paths.state.join(held)).unwrap();
+        assert!(platform::try_lock(&holder), "the test holder takes {held}");
+        let Err(err) = spawn_core_wait(&paths, false, Duration::from_millis(200)) else {
+            panic!("a held {held} with a silent socket must time out");
+        };
+        assert!(err.message.contains(held), "the error names the held lock: {}", err.message);
+        assert!(err.message.contains("no core answered"), "the error says the socket stayed silent: {}", err.message);
+        assert!(err.hint.contains("do not delete the lock file"), "the hint is safe: {}", err.hint);
+        let log = std::fs::read_to_string(paths.state.join("core.log")).unwrap();
+        assert!(log.contains(held), "core.log carries the reason: {log}");
+        drop(holder);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }
