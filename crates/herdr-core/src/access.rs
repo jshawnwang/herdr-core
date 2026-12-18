@@ -11,8 +11,7 @@
 //! principal never gains a method or terminal its grant does not cover.
 //!
 //! Secret primitives are shared, parameters are not. `ShareToken` carries
-//! at least 256 bits, so a fast hash at rest is fine. `PairingCode` (reserved for
-//! the tailnet pairing bootstrap) is a low-entropy human code: it needs
+//! at least 256 bits, so a fast hash at rest is fine. `PairingCode` is a low-entropy human code: it needs
 //! minutes-scale expiry, single use, strict rate-limit/lockout and an
 //! in-memory verifier, never a persisted fast hash of a small space. The
 //! two are incompatible newtypes with distinct stores, so a secret from
@@ -182,6 +181,13 @@ pub enum Principal {
     MachinePeer {
         name: String,
     },
+    /// An unauthenticated connection on a share endpoint presenting a
+    /// pairing code. The code alone grants nothing: the only method is
+    /// the one-time exchange for a normal guest token; attach, list and
+    /// pointer all stay denied until hello with that token.
+    Pairing {
+        share_id: String,
+    },
 }
 
 impl Principal {
@@ -261,17 +267,58 @@ impl ShareToken {
     }
 }
 
-/// Reserved: the tailnet pairing bootstrap code. A short human code that
-/// proves "add this peer identity", then dies. It is not a `ShareToken`,
-/// cannot grant share scope, and a share token cannot add anyone to an
-/// allowlist. No constructor yet: the pairing slice defines its store
-/// (in-memory verifier, single use, lockout) when it lands.
-pub struct PairingCode(#[allow(dead_code)] String);
+/// A short human pairing code (4 digits): a low-entropy bootstrap that
+/// exchanges, once, for a normal `ShareToken` under strict binding
+/// (share, source IP, mode, 5-minute expiry, 5 wrong attempts). It is
+/// not a `ShareToken`: it cannot attach, list or point, a share token
+/// cannot pair, and the code alone grants nothing. Only a salted
+/// verifier is kept, in memory only, compared in constant time; the
+/// code is never logged or listed.
+pub struct PairingCode(String);
 
 impl std::fmt::Debug for PairingCode {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("PairingCode(<redacted>)")
     }
+}
+
+impl PairingCode {
+    /// Uniform over 0000-9999 (rejection sampling, no modulo bias).
+    pub fn generate() -> PairingCode {
+        loop {
+            let hex = crate::platform::random_hex();
+            let n = u32::from_str_radix(&hex[..8], 16).unwrap();
+            if n < 4_294_960_000 {
+                return PairingCode(format!("{:04}", n % 10_000));
+            }
+        }
+    }
+
+    /// Exactly 4 ASCII digits; anything else is not a pairing code
+    /// (in particular a share token presented here is refused).
+    pub fn parse(text: &str) -> Option<PairingCode> {
+        (text.len() == 4 && text.bytes().all(|b| b.is_ascii_digit())).then(|| PairingCode(text.to_string()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Salted verifier bound to one share: the same digits on another
+    /// share verify differently, and the small code space is never
+    /// stored as a bare fast hash.
+    pub fn verifier(&self, salt: &[u8; 32], share_id: &str) -> [u8; 32] {
+        let mut hasher = Sha256::new();
+        hasher.update(salt);
+        hasher.update(share_id.as_bytes());
+        hasher.update(self.0.as_bytes());
+        hasher.finalize().into()
+    }
+}
+
+/// Fresh per-pairing salt for the verifier above.
+pub fn pairing_salt() -> [u8; 32] {
+    hash_secret(&crate::platform::random_hex())
 }
 
 /// Per-method authorization, per-pane capable via `params` (the share
@@ -314,6 +361,13 @@ pub fn authorize(principal: &Principal, method: &str, _params: &Value, routed: b
             }
         }
         Principal::MachinePeer { .. } => Err(format!("{method} is unavailable: this principal is not implemented yet")),
+        Principal::Pairing { .. } => {
+            if !routed && method == "share.pairing_exchange" {
+                Ok(())
+            } else {
+                Err(format!("{method} needs a guest token; a pairing code only exchanges for one"))
+            }
+        }
     }
 }
 
@@ -379,6 +433,16 @@ mod tests {
         for no in ["terminal.send", "terminal.run", "share.create", "machine.exec", "server.stop"] {
             assert!(authorize(&guest, no, &json!({}), false).is_err(), "{no}");
         }
+        // A pairing code alone: exchange only, never attach/list/pointer.
+        let pairing = Principal::Pairing { share_id: "s1".into() };
+        assert!(authorize(&pairing, "share.pairing_exchange", &json!({}), false).is_ok());
+        for no in ["hello", "terminal.list", "terminal.attach", "terminal.read", "events.subscribe", "share.pointer"] {
+            assert!(authorize(&pairing, no, &json!({}), false).is_err(), "{no}");
+        }
+        assert!(authorize(&pairing, "share.pairing_exchange", &json!({}), true).is_err(), "never routed");
+        assert!(PairingCode::parse("0123").is_some());
+        assert!(PairingCode::parse("hcs_token").is_none(), "a token is not a code");
+        assert!(PairingCode::parse("123").is_none() && PairingCode::parse("12345").is_none());
         assert!(authorize(&guest, "terminal.list", &json!({}), true).is_err(), "guest never routed");
     }
 

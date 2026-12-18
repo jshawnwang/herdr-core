@@ -55,6 +55,16 @@ coalesced, clamped to the pane grid, cleared on revoke/expiry/pane
 exit. Pointer is never forwarded to the program as mouse input, and
 view-mode guests cannot publish it. The host publishes its own pointer
 per share (`hc share pointer`); not publishing is the opt-out.
+Pairing (`hc share pairing <id> --source-ip <guest-ip>`) is a 4-digit
+bootstrap, never a capability: bound to one share, source IP (or the
+local endpoint), mode and 5-minute expiry, one-time, 5 wrong codes
+invalidate, exchanges rate-limited, only a salted verifier kept in
+memory (constant-time compare, never logged or listed). Over LAN the
+code is sent only inside TLS after the pairing invite's fingerprint
+verifies. Success mints a normal per-guest token; the code alone
+cannot attach, list or point, and replay, cross-share and cross-IP
+presentations are denied. Revoke, expiry and pane-exit kill live
+codes; concurrent codes and shares stay isolated.
 
 ## Sessions
 

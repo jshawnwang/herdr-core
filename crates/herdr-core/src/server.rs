@@ -230,7 +230,12 @@ pub(crate) fn hostname() -> String {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Endpoint {
     Main,
-    Share(String),
+    /// A share endpoint plus the connection source: LAN peer IP, or
+    /// `None` for the local socket. Pairing exchange binds to both.
+    Share {
+        id: String,
+        peer: Option<std::net::IpAddr>,
+    },
 }
 
 /// A share endpoint's socket, beside the core socket in the same private
@@ -257,7 +262,12 @@ pub fn spawn_share_endpoint(core: Arc<Core>, share_id: &str) -> io::Result<()> {
         loop {
             match listener.accept().await {
                 Ok((read, write)) => {
-                    tokio::spawn(connection(accept_core.clone(), read, write, Endpoint::Share(id.clone())));
+                    tokio::spawn(connection(
+                        accept_core.clone(),
+                        read,
+                        write,
+                        Endpoint::Share { id: id.clone(), peer: None },
+                    ));
                 }
                 Err(err) => {
                     eprintln!("core: share {id} accept failed: {err}");
@@ -313,7 +323,13 @@ pub fn spawn_share_lan(
                             Ok(Ok(tls)) => {
                                 eprintln!("core: share {conn_id} LAN connection from {peer}");
                                 let (read, write) = platform::tls_split(tls);
-                                let _ = connection(conn_core, read, write, Endpoint::Share(conn_id)).await;
+                                let _ = connection(
+                                    conn_core,
+                                    read,
+                                    write,
+                                    Endpoint::Share { id: conn_id, peer: Some(peer.ip()) },
+                                )
+                                .await;
                             }
                             Ok(Err(err)) => {
                                 eprintln!("core: share {conn_id} LAN TLS handshake from {peer} failed: {err}");
@@ -1016,7 +1032,7 @@ async fn handle(
                     None => crate::share::Principal::Local,
                 })
             }
-            Endpoint::Share(share_id) => {
+            Endpoint::Share { id: share_id, .. } => {
                 if method == "hello" {
                     if principal.as_ref().is_some_and(|p| p.is_guest()) {
                         if params["share_token"].is_string() {
@@ -1040,6 +1056,13 @@ async fn handle(
                     let guest = crate::share::Principal::ShareGuest { grant };
                     *slot.lock().unwrap_or_else(|p| p.into_inner()) = Some(guest.clone());
                     return Ok(guest);
+                }
+                if method == "share.pairing_exchange" {
+                    if principal.as_ref().is_some_and(|p| p.is_guest()) {
+                        return Err(RpcError::new("denied", "already joined this share", ""));
+                    }
+                    // The code alone: exchange only, nothing else.
+                    return Ok(crate::access::Principal::Pairing { share_id: share_id.clone() });
                 }
                 let Some(guest) = principal.clone().filter(|p| p.is_guest()) else {
                     return Err(RpcError::new(
@@ -1100,9 +1123,13 @@ async fn handle(
         Ok(principal) => principal,
         Err(e) => return reply(rpc::response(request["id"].clone(), Err(e))),
     };
-    let guest = principal.is_guest();
+    let guest = principal.is_guest() || matches!(principal, crate::access::Principal::Pairing { .. });
 
-    let call = api::Call { core, conn, peer, tailscale, plain, can_wait: true, principal };
+    let share_endpoint = match endpoint {
+        Endpoint::Share { id, peer } => Some((id.clone(), *peer)),
+        Endpoint::Main => None,
+    };
+    let call = api::Call { core, conn, peer, tailscale, plain, can_wait: true, principal, share_endpoint };
     let params = if guest { params } else { crate::remote::from_peer(core, conn, params) };
     let network = conn.is_some_and(|conn| conn.network);
     let admin_invite =

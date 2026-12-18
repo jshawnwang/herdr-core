@@ -1859,6 +1859,13 @@
             "description": "\"view\" or \"pointer\".",
             "type": "string"
           },
+          "pairings": {
+            "description": "Live pairing codes under this share (metadata only, never codes).",
+            "items": {
+              "$ref": "#/components/schemas/SharePairingInfo"
+            },
+            "type": "array"
+          },
           "remaining_ms": {
             "description": "Milliseconds left before expiry, for countdowns; null when the\nshare runs until stopped.",
             "format": "uint64",
@@ -1887,7 +1894,8 @@
           "endpoint",
           "created_ms",
           "joins",
-          "guests"
+          "guests",
+          "pairings"
         ],
         "type": "object"
       },
@@ -1920,6 +1928,111 @@
         },
         "required": [
           "shares"
+        ],
+        "type": "object"
+      },
+      "SharePairingCreateResult": {
+        "properties": {
+          "code": {
+            "description": "The 4-digit code, shown once. Core keeps only a salted verifier.",
+            "type": "string"
+          },
+          "endpoint": {
+            "description": "The share endpoint for local exchange.",
+            "type": "string"
+          },
+          "invite": {
+            "description": "LAN only: pairing invite (`hc-share-pair://…`, no secret: it\nnames the listener, share, pairing and certificate fingerprint;\nthe code is the secret and travels separately).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "pairing": {
+            "$ref": "#/components/schemas/SharePairingInfo"
+          }
+        },
+        "required": [
+          "pairing",
+          "code",
+          "endpoint"
+        ],
+        "type": "object"
+      },
+      "SharePairingExchangeResult": {
+        "properties": {
+          "share": {
+            "$ref": "#/components/schemas/ShareGrantInfo"
+          },
+          "token": {
+            "description": "The minted normal per-guest capability token, shown once.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "share",
+          "token"
+        ],
+        "type": "object"
+      },
+      "SharePairingInfo": {
+        "description": "One live pairing code as the host sees it. Never carries the code.",
+        "properties": {
+          "attempts_left": {
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "expires_ms": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "id": {
+            "type": "string"
+          },
+          "label": {
+            "type": "string"
+          },
+          "mode": {
+            "type": "string"
+          },
+          "remaining_ms": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "share": {
+            "type": "string"
+          },
+          "source_ip": {
+            "description": "Bound source IP; null means the local endpoint only.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "share",
+          "label",
+          "mode",
+          "expires_ms",
+          "remaining_ms",
+          "attempts_left"
+        ],
+        "type": "object"
+      },
+      "SharePairingRevokeResult": {
+        "properties": {
+          "revoked": {
+            "$ref": "#/components/schemas/SharePairingInfo"
+          }
+        },
+        "required": [
+          "revoked"
         ],
         "type": "object"
       },
@@ -6420,6 +6533,207 @@
         "name": "result",
         "schema": {
           "$ref": "#/components/schemas/ShareExtendResult"
+        }
+      }
+    },
+    {
+      "description": "Create a 4-digit pairing code for a live share: bound to the share, source IP (or local endpoint), mode and 5-minute expiry, one-time, 5 wrong codes invalidate. Returns the code once; core keeps only a salted verifier. Local only.",
+      "errors": [
+        {
+          "code": -32602,
+          "data": {
+            "kind": "invalid_params"
+          },
+          "message": "invalid_params"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "not_found"
+          },
+          "message": "not_found"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "denied"
+          },
+          "message": "denied"
+        }
+      ],
+      "name": "share.pairing_create",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "Own expiry for the minted guest token; null dies with the share.",
+          "name": "guest_ttl_seconds",
+          "required": false,
+          "schema": {
+            "description": "Own expiry for the minted guest token; null dies with the share.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "Label for the minted guest token (default \"guest\").",
+          "name": "label",
+          "required": false,
+          "schema": {
+            "description": "Label for the minted guest token (default \"guest\").",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "\"view\" or \"pointer\"; default the share's mode, never above it.",
+          "name": "mode",
+          "required": false,
+          "schema": {
+            "description": "\"view\" or \"pointer\"; default the share's mode, never above it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "The share id, or an unambiguous prefix of it.",
+          "name": "share",
+          "required": true,
+          "schema": {
+            "description": "The share id, or an unambiguous prefix of it.",
+            "type": "string"
+          }
+        },
+        {
+          "description": "Bound guest source IP for LAN exchange. Omit to bind the code\nto the local share endpoint only (LAN sources then denied).",
+          "name": "source_ip",
+          "required": false,
+          "schema": {
+            "description": "Bound guest source IP for LAN exchange. Omit to bind the code\nto the local share endpoint only (LAN sources then denied).",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "Code lifetime, at most 300 (default 300). Shorter only.",
+          "name": "ttl_seconds",
+          "required": false,
+          "schema": {
+            "description": "Code lifetime, at most 300 (default 300). Shorter only.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/SharePairingCreateResult"
+        }
+      }
+    },
+    {
+      "description": "Cancel a live pairing code by id or prefix. The share and its guests stay up. Local only.",
+      "errors": [
+        {
+          "code": -32602,
+          "data": {
+            "kind": "invalid_params"
+          },
+          "message": "invalid_params"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "not_found"
+          },
+          "message": "not_found"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "denied"
+          },
+          "message": "denied"
+        }
+      ],
+      "name": "share.pairing_revoke",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "The pairing id, or an unambiguous prefix of it.",
+          "name": "pairing",
+          "required": true,
+          "schema": {
+            "description": "The pairing id, or an unambiguous prefix of it.",
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/SharePairingRevokeResult"
+        }
+      }
+    },
+    {
+      "description": "On a share endpoint only: exchange a 4-digit pairing code once for a normal per-guest token. Bound to that share and the connection source; the code alone cannot attach, list or point. Cross-share/cross-source/expired/used codes are denied.",
+      "errors": [
+        {
+          "code": -32602,
+          "data": {
+            "kind": "invalid_params"
+          },
+          "message": "invalid_params"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "denied"
+          },
+          "message": "denied"
+        }
+      ],
+      "name": "share.pairing_exchange",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "The 4-digit code the host gave you (a secret, one-time).",
+          "name": "code",
+          "required": true,
+          "schema": {
+            "description": "The 4-digit code the host gave you (a secret, one-time).",
+            "type": "string"
+          }
+        },
+        {
+          "description": "The pairing id from the pairing invite.",
+          "name": "pairing",
+          "required": true,
+          "schema": {
+            "description": "The pairing id from the pairing invite.",
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/SharePairingExchangeResult"
         }
       }
     },

@@ -378,6 +378,7 @@ async fn server_stop_succeeds_even_when_the_registry_flush_times_out() {
         plain: None,
         can_wait: true,
         principal: crate::share::Principal::Local,
+        share_endpoint: None,
     };
     let started = Instant::now();
     let stop = crate::api::dispatch(&call, "server.stop", json!({})).await;
@@ -455,6 +456,7 @@ async fn label_and_kill_reply_with_the_record_observed_before_flushing() {
                 plain: None,
                 can_wait: true,
                 principal: crate::share::Principal::Local,
+                share_endpoint: None,
             };
             let request =
                 crate::api::dispatch(&call, method, json!({"terminal": crate::terminals::address(id), "labels": {}}));
@@ -531,6 +533,7 @@ async fn a_prepared_restart_survives_sigterm_and_rejects_stop() {
         plain: None,
         can_wait: true,
         principal: crate::share::Principal::Local,
+        share_endpoint: None,
     };
     crate::api::dispatch(&call, "server.restart", serde_json::json!({})).await.unwrap();
     crate::restart::on_sigterm(&core);
