@@ -65,6 +65,7 @@ pub fn serve() -> io::Result<()> {
     // Someone else holds the lock: they serve (or are handing over to whoever
     // starts the next core). Waiting here would start an unwanted core after a stop.
     if !platform::try_lock(&lock) {
+        eprintln!("core: not serving: core.lock is held by another process");
         return Ok(());
     }
     // A core of another state on this socket (another HOME or XDG_STATE_HOME):
