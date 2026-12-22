@@ -18,10 +18,7 @@ fn reach_start_upgrade_unknown_self_and_end() {
     let mut c = s.connect();
     // hello advertises the feature.
     let hello = c.call(2, "hello", json!({}));
-    assert!(
-        hello["result"]["features"].as_array().unwrap().iter().any(|f| f == "reach_events"),
-        "{hello}"
-    );
+    assert!(hello["result"]["features"].as_array().unwrap().iter().any(|f| f == "reach_events"), "{hello}");
     // First read: start, actor named. Repeat read: silent.
     c.call(3, "terminal.read", json!({"terminal": target, "caller": actor}));
     let e = next_event(&mut events, |m| m["params"]["type"] == "reach");
@@ -37,14 +34,10 @@ fn reach_start_upgrade_unknown_self_and_end() {
     assert_eq!(e["params"]["data"]["phase"], "start");
     // Unknown caller: actor null, never guessed.
     c.call(6, "terminal.read", json!({"terminal": target, "caller": "ppid:4242"}));
-    let e = next_event(&mut events, |m| {
-        m["params"]["type"] == "reach" && m["params"]["data"]["actor"].is_null()
-    });
+    let e = next_event(&mut events, |m| m["params"]["type"] == "reach" && m["params"]["data"]["actor"].is_null());
     assert_eq!(e["params"]["data"]["op"], "read");
     // Self-reach suppressed: next reach event is the lease end.
     c.call(7, "terminal.read", json!({"terminal": target, "caller": target}));
-    let e = next_event(&mut events, |m| {
-        m["params"]["type"] == "reach" && m["params"]["data"]["phase"] == "end"
-    });
+    let e = next_event(&mut events, |m| m["params"]["type"] == "reach" && m["params"]["data"]["phase"] == "end");
     assert!(e["params"]["data"]["at_ms"].is_number());
 }
