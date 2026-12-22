@@ -191,8 +191,7 @@ impl Core {
                 return Some(c.to_string());
             }
             let cid = crate::terminals::parse_id(c)?;
-            (cid != id && st.reg.terminals.contains_key(&cid))
-                .then(|| crate::terminals::address(cid))
+            (cid != id && st.reg.terminals.contains_key(&cid)).then(|| crate::terminals::address(cid))
         });
         if caller.and_then(crate::terminals::parse_id) == Some(id) {
             return;
@@ -207,10 +206,7 @@ impl Core {
                 upgrade
             }
             None => {
-                st.events.reaches.insert(
-                    key,
-                    ReachLease { actor: actor.clone(), target: id, write, last: now },
-                );
+                st.events.reaches.insert(key, ReachLease { actor: actor.clone(), target: id, write, last: now });
                 true
             }
         };
@@ -237,12 +233,7 @@ impl Core {
                 .collect();
             for key in due {
                 if let Some(lease) = st.events.reaches.remove(&key) {
-                    self.emit(
-                        &mut st,
-                        "reach",
-                        lease.target,
-                        reach_data(&lease.actor, lease.write, "end"),
-                    );
+                    self.emit(&mut st, "reach", lease.target, reach_data(&lease.actor, lease.write, "end"));
                 }
             }
         }
