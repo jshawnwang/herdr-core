@@ -1,5 +1,11 @@
 # herdr-core changelog
 
+## Unreleased
+
+### New
+- **Reach events: subscribers can see who is reading or writing a terminal.** A new `reach` event (`{actor, op, phase, at_ms}`, feature `reach_events`) fires when a caller reads (terminal.read, attach-observe) or writes (terminal.send/keys, attach-type) another terminal, lease-coalesced: first call starts, repeats refresh silently, read-to-write upgrade speaks again, end after ~2.5 s idle. Actor is the self-reported caller or null (unknown); awareness, not security. No text or keys content is carried. (herdr-rtui#592)
+
+
 ## [0.1.23] - 2026-12-01
 
 ### New
