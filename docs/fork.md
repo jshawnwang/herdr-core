@@ -24,6 +24,7 @@ the source of truth for herdr-core itself.
 | Fork maintenance doc | `docs/fork.md` | This runbook: patch list, sync and release procedure | No — fork-only |
 | Tailscale machine route (peer listener + local dial) | `crates/herdr-core/src/tailscale.rs`, `cli/tailscale.rs`, config/server/api/platform seams, `docs/tailscale.md` | Opt-in tailnet listener in hc (WhoIs allowlist, identity at dispatch) + `machine add --tailscale` TCP dial with core-id pin, refs #3/#4, vsock host WhoIs shim refs #13; design upstream herdrdev/herdr-core#644 | Yes — shaped to move upstream unchanged; no upstream PR without owner go |
 | Scoped share endpoint (slice 1a) | `crates/herdr-core/src/access.rs`, `share.rs`, `cli/share.rs`, hooks in `api.rs`/`server.rs`/`events.rs`, schema | Single-pane observe-only guest sharing enforced in core: per-share endpoint, mandatory guest token, expiry, opt-in LAN TLS listener per share with fingerprint-pinned invite (1b), pointer presence protocol scoped per share, never program input (2a), 4-digit pairing-code exchange bound to share/source/mode/expiry minting a normal guest token (refs #23). Tailnet grant is a later slice | Candidate — additive protocol, isolated module; not proposed upstream yet |
+| Upstream sync automation | `.github/workflows/upstream-sync.yml`, `scripts/upstream-sync.sh` | Daily fetch of upstream `master`, replay fork patches, test, auto-merge sync PR or file drift issue, refs #25 | No — fork-only |
 | Fork dev build | `.github/workflows/fork-dev.yml`, `scripts/publish-fork-dev.sh` | Build static musl `hc` (linux x86_64 + aarch64) in CI and publish a rolling `dev` prerelease with stable download URLs | No — fork-only; upstream releases stay tag-driven |
 
 When a patch is added, add a row here in the same pull request. When
@@ -47,6 +48,39 @@ change), remove its row in the sync pull request that drops it.
 4. CI must pass on the sync pull request before merging. Record the
    new upstream base commit in the pull request and in the issue
    how/why comment.
+
+### Daily automation
+
+`.github/workflows/upstream-sync.yml` runs the procedure above daily
+(and on `workflow_dispatch`), refs #25:
+
+- No drift (upstream tip already in `master`): quiet; a moot sync
+  pull request or drift issue is closed.
+- Clean drift: fork patch commits (non-merge commits in `master`
+  not in upstream) are replayed onto the upstream tip on
+  `bot/upstream-sync`, fmt/clippy/linux-musl tests run in the sync
+  workflow, and the one sync pull request auto-merges with a merge
+  commit. Never squash a sync pull request: squash would collapse
+  upstream plus fork patches into one commit and destroy the patch
+  list. The merge commit is the automation exception to "never
+  merge upstream into a patched `master`" — patch commits stay
+  preserved, and the next sync excludes merge commits and already
+  absorbed upstream commits when computing what to replay. Manual
+  sync still rebases on a branch as above.
+- Broken drift (replay conflict or test failure): nothing merges;
+  one updating `upstream sync drift: herdr-core` issue is filed for
+  a human patch rebase. The next clean run closes it.
+- Auto-merge is guarded: only `bot/upstream-sync`, only the exact
+  tree tested in the same run, upstream range / patch impact /
+  test evidence / UNVERIFIED recorded in the pull request body
+  before merging. The full `ci.yml` matrix runs on the resulting
+  `master` push.
+- No extra credential is required: the default `GITHUB_TOKEN` is
+  same-repo scoped and can push the bot branch and open/merge the
+  sync pull request. Pull requests it creates do not auto-trigger
+  `pull_request` CI, which is why tests run inside the sync
+  workflow before merging. An owner-set `UPSTREAM_SYNC_TOKEN`
+  secret, if present, is used instead.
 
 ## Release procedure (fork dev build)
 

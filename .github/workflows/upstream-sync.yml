@@ -1,0 +1,237 @@
+# Daily upstream sync for this fork (refs #25, docs/fork.md).
+#
+#   no drift     -> quiet; a now-moot open sync PR is closed.
+#   clean drift  -> fork patches replay onto upstream master, tests
+#                   pass in this workflow, ONE sync PR on
+#                   bot/upstream-sync is opened/updated and then
+#                   auto-merged with a merge commit (never squash:
+#                   fork patch commits stay preserved). No human
+#                   merge wait.
+#   broken drift -> replay conflict or test failure: no merge, ONE
+#                   updating drift issue for a human patch rebase.
+#
+# Auto-merge guards: only the bot/upstream-sync branch, only the
+# exact tree tested in this same run, PR body records upstream
+# range / patch impact / test evidence / UNVERIFIED before merge.
+# Gate is this workflow's tests (fmt + linux musl suite, mirroring
+# ci.yml's linux job); the full matrix runs on the resulting master
+# push via ci.yml, and fork-dev republishes from master.
+#
+# Token: default GITHUB_TOKEN is same-repo scoped and enough to push
+# the bot branch and open/merge the PR and drift issue. Caveat: PRs
+# created with GITHUB_TOKEN do not auto-trigger pull_request CI,
+# which is why the tests run here, before merge. If the owner sets
+# an UPSTREAM_SYNC_TOKEN secret, it is used instead and PR CI also
+# triggers; this workflow never creates or sets secrets.
+#
+# Steps that execute upstream code (tests on the rebased tree) run
+# before any write token is introduced; the token appears only in
+# the publish step.
+name: upstream-sync
+
+on:
+  schedule:
+    # Daily, off the top of the hour (GitHub queues those hardest).
+    - cron: "47 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+
+concurrency:
+  group: upstream-sync
+  cancel-in-progress: false
+
+env:
+  RUST_TOOLCHAIN: 1.95.0
+  CARGO_PROFILE_DEV_DEBUG: "1"
+  CARGO_PROFILE_TEST_DEBUG: "1"
+  HC_TEST_WATCHDOG_S: "120"
+  HC_TEST_SLOW_RUNNER: "1"
+  SYNC_BRANCH: bot/upstream-sync
+  DRIFT_TITLE: "upstream sync drift: herdr-core"
+
+jobs:
+  sync:
+    name: upstream sync
+    # Sync PRs are always based on master; dispatching this workflow
+    # from another branch must not sync onto it.
+    if: github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: master
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Replay fork patches onto upstream master
+        id: sync
+        run: |
+          set +e
+          REPORT="$RUNNER_TEMP/upstream-sync-report.md" \
+            sh scripts/upstream-sync.sh
+          rc=$?
+          echo "upstream-sync exit code: $rc"
+          if [ "$rc" -eq 0 ] || [ "$rc" -eq 2 ] || [ "$rc" -eq 3 ]; then
+            exit 0
+          fi
+          exit "$rc"
+
+      # Test toolchain only when there is a clean rebased tree to test.
+      - if: steps.sync.outputs.result == 'clean'
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          components: clippy, rustfmt
+          targets: x86_64-unknown-linux-musl
+      - if: steps.sync.outputs.result == 'clean'
+        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.16.0
+      - if: steps.sync.outputs.result == 'clean'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: x86_64-unknown-linux-musl-dev
+          cache-workspace-crates: true
+          cache-bin: false
+          save-if: ${{ github.ref == 'refs/heads/master' }}
+
+      - name: Test rebased tree (fmt + linux musl suite, as ci.yml)
+        id: test
+        if: steps.sync.outputs.result == 'clean'
+        env:
+          CC_x86_64_unknown_linux_musl: ${{ github.workspace }}/scripts/zig-cc-cross.sh
+        run: |
+          set +e
+          git submodule update --init --depth 1 vendor/ghostty
+          cargo fmt --all -- --check &&
+            cargo clippy --locked --target x86_64-unknown-linux-musl \
+              --all-targets -- -D warnings &&
+            cargo test --locked --no-fail-fast \
+              --target x86_64-unknown-linux-musl -- --test-threads 4
+          rc=$?
+          echo "test exit code: $rc"
+          echo "rc=$rc" >>"$GITHUB_OUTPUT"
+          exit 0
+
+      - name: Publish (sync PR + auto-merge, drift issue, or quiet)
+        env:
+          GH_TOKEN: ${{ secrets.UPSTREAM_SYNC_TOKEN || github.token }}
+          RESULT: ${{ steps.sync.outputs.result }}
+          TEST_RC: ${{ steps.test.outputs.rc }}
+        run: |
+          set -eu
+          report="$RUNNER_TEMP/upstream-sync-report.md"
+          body="$RUNNER_TEMP/upstream-sync-body.md"
+
+          drift_issue() {
+            gh issue list --state open --search "\"$DRIFT_TITLE\" in:title" \
+              --json number,title \
+              --jq ".[] | select(.title == \"$DRIFT_TITLE\") | .number" \
+              | head -n 1
+          }
+          sync_pr() {
+            gh pr list --state open --head "$SYNC_BRANCH" \
+              --json number --jq '.[0].number // empty'
+          }
+
+          if [ "$RESULT" = "no-drift" ]; then
+            pr=$(sync_pr)
+            if [ -n "$pr" ]; then
+              gh pr close "$pr" \
+                --comment "Upstream tip is already in master; sync PR is moot. Closed by upstream-sync (refs #25)."
+            fi
+            issue=$(drift_issue)
+            if [ -n "$issue" ]; then
+              gh issue close "$issue" \
+                --comment "No drift: upstream tip is already in master. Closed by upstream-sync (refs #25)."
+            fi
+            echo "no drift: quiet"
+            exit 0
+          fi
+
+          if [ "$RESULT" = "clean" ] && [ "${TEST_RC:-1}" = "0" ]; then
+            tested=$(git rev-parse HEAD)
+            {
+              echo "Daily upstream sync (refs #25): fork patches replayed"
+              echo "onto upstream master, tests passed in the sync workflow,"
+              echo "auto-merging with a merge commit (never squash, fork"
+              echo "patch commits preserved). Human merge not required;"
+              echo "broken drift would have filed a drift issue instead."
+              echo
+              cat "$report"
+              echo
+              echo "### Test evidence"
+              echo
+              echo "- \`cargo fmt --all -- --check\`: pass"
+              echo "- \`cargo clippy --locked --target x86_64-unknown-linux-musl --all-targets -- -D warnings\`: pass"
+              echo "- \`cargo test --locked --no-fail-fast --target x86_64-unknown-linux-musl\`: pass"
+              echo "- Tested tree: \`$tested\` (exact tree merged)"
+              echo
+              echo "UNVERIFIED: full ci.yml matrix (macOS/Windows/upgrade)"
+              echo "runs on the resulting master push, not before merge;"
+              echo "pull_request CI does not auto-trigger for"
+              echo "GITHUB_TOKEN-created PRs unless UPSTREAM_SYNC_TOKEN is set."
+            } >"$body"
+
+            git remote set-url origin \
+              "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+            git push --force origin "HEAD:refs/heads/$SYNC_BRANCH"
+
+            pr=$(sync_pr)
+            if [ -n "$pr" ]; then
+              gh pr edit "$pr" --body-file "$body"
+            else
+              gh pr create --base master --head "$SYNC_BRANCH" \
+                --title "chore(fork): sync upstream master (refs #25)" \
+                --body-file "$body"
+              pr=$(sync_pr)
+            fi
+            # Auto-merge only this bot branch, only the tested tree:
+            # refuse if the PR head moved since the push above.
+            head_sha=$(gh pr view "$pr" --json headRefOid --jq .headRefOid)
+            if [ "$head_sha" != "$tested" ]; then
+              echo "PR head $head_sha != tested $tested; refusing auto-merge" >&2
+              exit 1
+            fi
+            gh pr merge "$pr" --merge \
+              --subject "merge: sync upstream master (refs #25)" \
+              --body "Auto-merged by upstream-sync after clean rebase and passing tests in the sync workflow. Merge commit preserves fork patch commits; never squash sync PRs (docs/fork.md)."
+
+            issue=$(drift_issue)
+            if [ -n "$issue" ]; then
+              gh issue close "$issue" \
+                --comment "Resolved: clean sync PR #$pr auto-merged. Closed by upstream-sync (refs #25)."
+            fi
+            echo "clean drift: sync PR #$pr auto-merged"
+            exit 0
+          fi
+
+          # Broken drift or test failure: no merge, one drift issue.
+          {
+            echo "Daily upstream sync is broken (refs #25): no sync PR"
+            echo "was merged. A human needs to rebase the fork patches"
+            echo "per docs/fork.md, resolve, and land the result; the"
+            echo "next clean run closes this issue automatically."
+            echo
+            cat "$report"
+            if [ "$RESULT" = "clean" ]; then
+              echo
+              echo "### Result: tests failed on rebased tree"
+              echo
+              echo "Replay was clean but fmt/clippy/test failed"
+              echo "(exit ${TEST_RC:-unknown}); see the workflow run log."
+            fi
+          } >"$body"
+          issue=$(drift_issue)
+          if [ -n "$issue" ]; then
+            gh issue edit "$issue" --body-file "$body"
+            echo "broken drift: updated drift issue #$issue"
+          else
+            gh issue create --title "$DRIFT_TITLE" --body-file "$body"
+            echo "broken drift: created drift issue"
+          fi
