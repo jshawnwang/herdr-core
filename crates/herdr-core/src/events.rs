@@ -13,10 +13,27 @@ use tokio::sync::mpsc;
 /// Events queued for a plain-mode subscriber before it counts as behind.
 pub const PLAIN_QUEUE: usize = 1024;
 
+/// Reach lease idle window: repeats refresh silently, the
+/// lease ends (one `end` event) after this long with no call.
+pub const REACH_IDLE: std::time::Duration = std::time::Duration::from_millis(2500);
+
+/// One live reach: `actor` (None = unknown) reading or
+/// writing terminal `target`, coalesced as a lease so a
+/// polling reader emits one start, not one event per call.
+pub(crate) struct ReachLease {
+    actor: Option<String>,
+    target: u32,
+    write: bool,
+    last: std::time::Instant,
+}
+
 #[derive(Default)]
 pub struct Events {
     pub seq: u64,
     pub(crate) subs: Vec<Sub>,
+    /// Live reach leases by (actor key, target); actor key is
+    /// the caller address, or "" for unknown.
+    pub(crate) reaches: BTreeMap<(String, u32), ReachLease>,
 }
 
 #[derive(Clone, Default)]
@@ -123,6 +140,15 @@ fn notification(method: &str, params: Value) -> String {
     format!("{}\n", json!({"jsonrpc": "2.0", "method": method, "params": params}))
 }
 
+fn reach_data(actor: &Option<String>, write: bool, phase: &str) -> Value {
+    json!({
+        "actor": actor,
+        "op": if write { "write" } else { "read" },
+        "phase": phase,
+        "at_ms": crate::runtime::now_ms(),
+    })
+}
+
 impl Core {
     /// Terminals the filter matches: here, then those mirrored from machines.
     pub fn matching(&self, st: &State, filter: &Filter) -> Vec<Value> {
@@ -145,6 +171,81 @@ impl Core {
     /// Every terminal the filter matches, with the sequence it is current at.
     pub fn snapshot(&self, st: &State, filter: &Filter) -> Value {
         json!({"seq": st.events.seq, "terminals": self.matching(st, filter)})
+    }
+
+    /// Record a reach: `caller` read (write=false) or wrote
+    /// (send/keys/interrupt/attach-type) terminal `id`.
+    /// Lease-coalesced: first call emits `reach` start,
+    /// repeats refresh silently, read->write upgrade emits
+    /// again, `expire_reaches` emits end after REACH_IDLE.
+    /// Attribution is honest, never guessed: caller is
+    /// self-reported; absent, `ppid:*`, or not a live
+    /// terminal here (and not `machine/tN`) is unknown
+    /// (actor null); self-reach is suppressed. No text or
+    /// keys content ever enters the event. Awareness, not
+    /// security: same-account callers can spoof `caller`.
+    pub fn reach(&self, caller: Option<&str>, id: u32, write: bool) {
+        let mut st = self.lock();
+        let actor = caller.and_then(|c| {
+            if c.contains('/') {
+                return Some(c.to_string());
+            }
+            let cid = crate::terminals::parse_id(c)?;
+            (cid != id && st.reg.terminals.contains_key(&cid))
+                .then(|| crate::terminals::address(cid))
+        });
+        if caller.and_then(crate::terminals::parse_id) == Some(id) {
+            return;
+        }
+        let key = (actor.clone().unwrap_or_default(), id);
+        let now = std::time::Instant::now();
+        let emit = match st.events.reaches.get_mut(&key) {
+            Some(lease) => {
+                let upgrade = write && !lease.write;
+                lease.write |= write;
+                lease.last = now;
+                upgrade
+            }
+            None => {
+                st.events.reaches.insert(
+                    key,
+                    ReachLease { actor: actor.clone(), target: id, write, last: now },
+                );
+                true
+            }
+        };
+        if emit {
+            self.emit(&mut st, "reach", id, reach_data(&actor, write, "start"));
+        }
+    }
+
+    /// Emit `reach` end for leases idle past REACH_IDLE.
+    /// Runs as a server task; also the resync story: a
+    /// subscriber that missed an end sees the lease die
+    /// here, never a reach that lives forever.
+    pub async fn expire_reaches(self: Arc<Self>) {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            let mut st = self.lock();
+            let now = std::time::Instant::now();
+            let due: Vec<(String, u32)> = st
+                .events
+                .reaches
+                .iter()
+                .filter(|(_, l)| now.duration_since(l.last) >= REACH_IDLE)
+                .map(|(k, _)| k.clone())
+                .collect();
+            for key in due {
+                if let Some(lease) = st.events.reaches.remove(&key) {
+                    self.emit(
+                        &mut st,
+                        "reach",
+                        lease.target,
+                        reach_data(&lease.actor, lease.write, "end"),
+                    );
+                }
+            }
+        }
     }
 
     pub fn subscribe(&self, st: &mut State, filter: Filter, sink: Sink) {
