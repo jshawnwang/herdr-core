@@ -36,6 +36,8 @@ fn reach_start_upgrade_unknown_self_and_end() {
     c.call(6, "terminal.read", json!({"terminal": target, "caller": "ppid:4242"}));
     let e = next_event(&mut events, |m| m["params"]["type"] == "reach" && m["params"]["data"]["actor"].is_null());
     assert_eq!(e["params"]["data"]["op"], "read");
+    // Human client caller suppressed too.
+    c.call(8, "terminal.read", json!({"terminal": target, "caller": "client:herdr-rtui"}));
     // Self-reach suppressed: next reach event is the lease end.
     c.call(7, "terminal.read", json!({"terminal": target, "caller": target}));
     let e = next_event(&mut events, |m| m["params"]["type"] == "reach" && m["params"]["data"]["phase"] == "end");
