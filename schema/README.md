@@ -180,11 +180,21 @@ Each event's `data`, and how to apply it to a snapshot:
 | `labels` | `{labels}`: all labels now; plus `record` (the whole `Terminal`) when it newly matches your filter | replace `labels`; with `record`, add it; with a label filter, a terminal that no longer matches leaves your view (you still get this event) |
 | `size` | `{cols, rows}` | set both |
 | `foreground` | `{pid, name, argv, cwd}`, or null: what runs in it now (the foreground process group's leader) and its folder; read about twice a second | set `foreground` |
+| `reach` | `{actor, op, phase, at_ms}`: `actor` is the calling terminal's address (`t1`, `machine/t1`) or null when unknown; `op` is `read` (terminal.read, attach-observe) or `write` (terminal.send/keys, attach-type); `phase` is `start` or `end` | show who is reaching into this terminal; clear on `end` |
 
 On Linux, if the core can identify the process but is denied access to its
 working directory, it uses the terminal's latest OSC 7 directory report if it
 names an absolute path on this machine. This is a hint from the terminal;
 the OS directory takes precedence whenever it can be read.
+
+Reach is lease-coalesced: the first read/write call emits `start`, repeats
+refresh silently, a read-to-write upgrade emits `start` again, and `end`
+follows after about 2.5 s with no call. `actor` is the self-reported
+`caller`: absent, `ppid:*`, or not a live terminal here means null
+(unknown), and self-reach emits nothing, and human clients identifying as `client:<name>` (their own attach/read poll) emit no reach. Attribution is awareness, not
+security — a same-account caller can spoof it. The event never carries
+text or keys content. Cores that emit it list `reach_events` in the
+`hello` features; older clients may ignore the unknown kind.
 
 Terminals on machines this core added are in the same stream, addressed as
 seen from here (`rohan/t7`), in the same order and filters (`terminal`,

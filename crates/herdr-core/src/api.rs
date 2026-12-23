@@ -29,6 +29,7 @@ pub const FEATURES: &[&str] = &[
     crate::share::FEATURE,
     crate::share::POINTER_FEATURE,
     crate::share::PAIRING_FEATURE,
+    "reach_events",
 ];
 
 pub const FINISHED_LINES: usize = 1000;
@@ -520,6 +521,7 @@ async fn terminal_read(core: Ctx<'_>, mut p: ReadParams) -> Result<ReadResult, R
         p.lines = p.lines.min(crate::share::HISTORY_CAP);
     }
     core.saw(p.caller.as_deref(), id);
+    core.reach(p.caller.as_deref(), id, false);
     // A full-screen app keeps its history to itself: scroll it to read it.
     let full_screen = core.lock().screens.get(&id).is_some_and(|s| s.alt_screen());
     if full_screen && p.lines > 0 && !core.principal.is_guest() {
@@ -606,7 +608,9 @@ async fn terminal_attach(core: Ctx<'_>, p: AttachParams) -> Result<AttachResult,
         display: if guest { Default::default() } else { p.display },
         resumed: !guest && p.resumed,
     };
+    let observe = req.observe;
     let channel = core.attach(conn, id, req)?;
+    core.reach(p.caller.as_deref(), id, !observe);
     let mut shared = record(core, id)?;
     if guest {
         crate::share::scrub_terminal(&mut shared);
@@ -652,6 +656,7 @@ async fn terminal_send(core: Ctx<'_>, p: SendParams) -> Result<SendResult, RpcEr
         core.changed.notify_waiters();
     }
     core.saw(p.caller.as_deref(), id);
+    core.reach(p.caller.as_deref(), id, true);
     if core.can_wait
         && let Some(caller) = &p.caller
     {
@@ -704,6 +709,7 @@ async fn terminal_keys(core: Ctx<'_>, p: KeysParams) -> Result<KeysResult, RpcEr
     let id = resolve(core, &p.terminal)?;
     let (status, turn) = core.keys(id, &p.keys).await?;
     core.saw(p.caller.as_deref(), id);
+    core.reach(p.caller.as_deref(), id, true);
     core.flush_observed().await?;
     Ok(KeysResult { status, turn })
 }
