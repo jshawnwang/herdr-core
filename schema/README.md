@@ -191,7 +191,7 @@ Reach is lease-coalesced: the first read/write call emits `start`, repeats
 refresh silently, a read-to-write upgrade emits `start` again, and `end`
 follows after about 2.5 s with no call. `actor` is the self-reported
 `caller`: absent, `ppid:*`, or not a live terminal here means null
-(unknown), and self-reach emits nothing. Attribution is awareness, not
+(unknown), and self-reach emits nothing, and human clients identifying as `client:<name>` (their own attach/read poll) emit no reach. Attribution is awareness, not
 security — a same-account caller can spoof it. The event never carries
 text or keys content. Cores that emit it list `reach_events` in the
 `hello` features; older clients may ignore the unknown kind.
