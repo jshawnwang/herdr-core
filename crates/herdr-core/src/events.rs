@@ -185,6 +185,11 @@ impl Core {
     /// keys content ever enters the event. Awareness, not
     /// security: same-account callers can spoof `caller`.
     pub fn reach(&self, caller: Option<&str>, id: u32, write: bool) {
+        // Human clients identify as `client:<name>`; their
+        // own attach/read poll is not agent reach.
+        if caller.is_some_and(|c| c.starts_with("client:")) {
+            return;
+        }
         let mut st = self.lock();
         let actor = caller.and_then(|c| {
             if c.contains('/') {
