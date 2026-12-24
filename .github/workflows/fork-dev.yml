@@ -1,8 +1,11 @@
 # Fork-only dev build (see docs/fork.md): static musl hc for
-# linux x86_64 + aarch64, same shape as upstream's Linux release
-# builds, published to a rolling `dev` prerelease with stable
-# download URLs. Upstream's tag-driven release.yml is untouched;
-# this workflow never pushes a v* tag and never marks Latest.
+# linux x86_64 + aarch64 and Windows x86_64 hc (exe + Microsoft
+# ConPTY), same shape as upstream's release builds, published to
+# a rolling `dev` prerelease with stable download URLs so
+# downstream archives can bundle a pinned fork hc on every
+# platform (refs #30). Upstream's tag-driven release.yml is
+# untouched; this workflow never pushes a v* tag and never
+# marks Latest.
 #
 # Pull requests build + smoke-test only. Publishing happens on
 # master pushes and manual dispatch on master.
@@ -32,6 +35,7 @@ jobs:
         include:
           - { name: linux-x86_64, target: x86_64-unknown-linux-musl, runner: ubuntu-latest, machine: 62 }
           - { name: linux-aarch64, target: aarch64-unknown-linux-musl, runner: ubuntu-22.04-arm, machine: 183 }
+          - { name: windows-x86_64, target: x86_64-pc-windows-msvc, runner: windows-2022, machine: 0 }
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 75
     defaults:
@@ -61,6 +65,7 @@ jobs:
           CC_x86_64_unknown_linux_musl: ${{ github.workspace }}/scripts/zig-cc-cross.sh
           CC_aarch64_unknown_linux_musl: ${{ github.workspace }}/scripts/zig-cc-cross.sh
       - name: ELF gate, version honesty, real hc smoke
+        if: runner.os != 'Windows'
         env:
           BIN: target/${{ matrix.target }}/release/herdr-core
           EXPECT_MACHINE: ${{ matrix.machine }}
@@ -115,7 +120,71 @@ jobs:
           cleanup
           trap - EXIT
           echo "real hc smoke: PASS (${{ matrix.name }})"
+      # Windows, same shape as upstream release.yml's Windows
+      # pack: exe + Microsoft ConPTY beside it (Windows' own
+      # ConPTY swallows hc's answers) + notices. Unsigned: the
+      # Azure signing job upstream is maintainer-only.
+      - name: Version honesty, VC-runtime gate, real hc smoke, pack (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $bin = "target/${{ matrix.target }}/release/herdr-core.exe"
+          $base = (Select-String -Path crates/herdr-core/Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+          $got = & $bin --version
+          if ($LASTEXITCODE) { throw "herdr-core.exe --version failed" }
+          Write-Host "version: $got (base $base, fork commit $env:GITHUB_SHA)"
+          if ($got -ne "hc $base") { throw "binary version must stay the upstream base version" }
+          & $bin --help | Out-Null
+          if ($LASTEXITCODE) { throw "herdr-core.exe --help failed" }
+          # A clean Windows has no Visual C++ runtime.
+          $text = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($bin)).ToLower()
+          foreach ($dll in "vcruntime140", "msvcp140", "api-ms-win-crt-") { if ($text.Contains($dll)) { throw "herdr-core.exe imports $dll" } }
+          # ConPTY beside the exe, as shipped, before the real run.
+          scripts/fetch-conpty.ps1 -Dest "target/${{ matrix.target }}/release"
+          # Real run, isolated session + scratch dirs, never the
+          # runner's real core (none) or home state.
+          $scratch = Join-Path ([IO.Path]::GetTempPath()) "fork-dev-smoke-$PID"
+          New-Item -ItemType Directory -Force "$scratch/local", "$scratch/state", "$scratch/config" | Out-Null
+          $env:LOCALAPPDATA = "$scratch/local"
+          $env:USERPROFILE = $scratch
+          $env:XDG_STATE_HOME = "$scratch/state"
+          $env:XDG_CONFIG_HOME = "$scratch/config"
+          $env:HC_SESSION = "fork-dev-smoke-$PID"
+          Remove-Item Env:HC_SOCKET -ErrorAction SilentlyContinue
+          try {
+            & $bin server start
+            if ($LASTEXITCODE) { throw "server start failed" }
+            & $bin run --bg --name smoke cmd /c "echo fork-dev-smoke-ok & ping -n 6 127.0.0.1 >nul"
+            if ($LASTEXITCODE) { throw "run failed" }
+            $ls = & $bin ls
+            $ls | Write-Host
+            if (-not ($ls -match "smoke")) { throw "smoke terminal not listed" }
+          } finally {
+            & $bin server stop | Out-Null
+          }
+          Write-Host "real hc smoke: PASS (${{ matrix.name }})"
+          # Pack: upstream Windows zip shape + VERSION.txt.
+          $stage = Join-Path ([IO.Path]::GetTempPath()) "fork-dev-stage-$PID"
+          New-Item -ItemType Directory -Force "$stage/THIRD-PARTY-NOTICES", dist | Out-Null
+          Copy-Item $bin "$stage/"
+          Copy-Item -Recurse "target/${{ matrix.target }}/release/conpty" "$stage/"
+          Copy-Item LICENSE "$stage/"
+          Copy-Item crates/herdr-core/THIRD-PARTY-NOTICES "$stage/THIRD-PARTY-NOTICES/herdr-core.txt"
+          Copy-Item distribution/windows/* "$stage/THIRD-PARTY-NOTICES/"
+          @(
+            "herdr-core $base (fork dev build, ${{ matrix.name }})"
+            "fork commit $env:GITHUB_SHA"
+            "source https://github.com/$env:GITHUB_REPOSITORY/commit/$env:GITHUB_SHA"
+            "binary reports upstream base version: hc $base"
+            "license Apache-2.0 (see LICENSE + THIRD-PARTY-NOTICES/); ConPTY MIT (see THIRD-PARTY-NOTICES/)"
+          ) | Set-Content -Encoding ascii "$stage/VERSION.txt"
+          tar -a -cf "dist/herdr-core-${{ matrix.name }}.zip" -C $stage herdr-core.exe conpty LICENSE THIRD-PARTY-NOTICES VERSION.txt
+          if ($LASTEXITCODE) { throw "zip failed" }
+          Get-ChildItem dist
+          (Get-FileHash "dist/herdr-core-${{ matrix.name }}.zip" -Algorithm SHA256).Hash.ToLower()
       - name: Pack
+        if: runner.os != 'Windows'
         run: |
           set -euo pipefail
           base=$(sed -n 's/^version = "\(.*\)"/\1/p' crates/herdr-core/Cargo.toml | head -1)
@@ -139,7 +208,7 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: fork-dev-${{ matrix.name }}
-          path: dist/herdr-core-${{ matrix.name }}.tar.gz
+          path: dist/herdr-core-${{ matrix.name }}.*
           if-no-files-found: error
           retention-days: 14
 
@@ -166,7 +235,7 @@ jobs:
           ls -lh dist
           sh scripts/publish-fork-dev.sh dist
           {
-            echo "### fork dev build (static musl x86_64 + aarch64, rolling prerelease)"
+            echo "### fork dev build (linux x86_64 + aarch64 musl, windows x86_64, rolling prerelease)"
             echo '```sh'
             echo "wget https://github.com/${GITHUB_REPOSITORY}/releases/download/dev/herdr-core-linux-aarch64.tar.gz"
             echo "wget https://github.com/${GITHUB_REPOSITORY}/releases/download/dev/SHA256SUMS.txt"
