@@ -25,7 +25,7 @@ the source of truth for herdr-core itself.
 | Tailscale machine route (peer listener + local dial) | `crates/herdr-core/src/tailscale.rs`, `cli/tailscale.rs`, config/server/api/platform seams, `docs/tailscale.md` | Opt-in tailnet listener in hc (WhoIs allowlist, identity at dispatch) + `machine add --tailscale` TCP dial with core-id pin, refs #3/#4, vsock host WhoIs shim refs #13; design upstream herdrdev/herdr-core#644 | Yes — shaped to move upstream unchanged; no upstream PR without owner go |
 | Scoped share endpoint (slice 1a) | `crates/herdr-core/src/access.rs`, `share.rs`, `cli/share.rs`, hooks in `api.rs`/`server.rs`/`events.rs`, schema | Single-pane observe-only guest sharing enforced in core: per-share endpoint, mandatory guest token, expiry, opt-in LAN TLS listener per share with fingerprint-pinned invite (1b), pointer presence protocol scoped per share, never program input (2a), 4-digit pairing-code exchange bound to share/source/mode/expiry minting a normal guest token (refs #23). Tailnet grant is a later slice | Candidate — additive protocol, isolated module; not proposed upstream yet |
 | Upstream sync automation | `.github/workflows/upstream-sync.yml`, `scripts/upstream-sync.sh` | Daily fetch of upstream `master`, replay fork patches, test, auto-merge sync PR or file drift issue, refs #25 | No — fork-only |
-| Fork dev build | `.github/workflows/fork-dev.yml`, `scripts/publish-fork-dev.sh` | Build static musl `hc` (linux x86_64 + aarch64) in CI and publish a rolling `dev` prerelease with stable download URLs | No — fork-only; upstream releases stay tag-driven |
+| Fork dev build | `.github/workflows/fork-dev.yml`, `scripts/publish-fork-dev.sh` | Build static musl `hc` (linux x86_64 + aarch64) and Windows x86_64 `hc` (exe + ConPTY, upstream release shape, refs #30) in CI and publish a rolling `dev` prerelease with stable download URLs | No — fork-only; upstream releases stay tag-driven |
 
 When a patch is added, add a row here in the same pull request. When
 a patch is dropped (for example because upstream took an equivalent
@@ -92,10 +92,14 @@ manual `workflow_dispatch` on `master`):
 - Static musl binaries, same shape as upstream's Linux release
   builds: `herdr-core-linux-x86_64.tar.gz` and
   `herdr-core-linux-aarch64.tar.gz`, each containing `herdr-core`,
-  `LICENSE`, `THIRD-PARTY-NOTICES`, and `VERSION.txt`.
-- `SHA256SUMS.txt` covers both tarballs; stable URLs:
+  `LICENSE`, `THIRD-PARTY-NOTICES`, and `VERSION.txt`; plus
+  `herdr-core-windows-x86_64.zip`, same shape as upstream's
+  Windows release zip (`herdr-core.exe`, `conpty/`, `LICENSE`,
+  `THIRD-PARTY-NOTICES/`) plus `VERSION.txt`, unsigned (upstream
+  Azure signing is maintainer-only).
+- `SHA256SUMS.txt` covers all three archives; stable URLs:
   `https://github.com/jshawnwang/herdr-core/releases/download/dev/herdr-core-linux-aarch64.tar.gz`
-  (and `linux-x86_64` likewise).
+  (and `linux-x86_64` / `windows-x86_64.zip` likewise).
 - Version honesty: the binary reports the upstream base version
   (`hc --version` prints the `crates/herdr-core/Cargo.toml` version,
   unchanged). The exact fork commit is in `VERSION.txt` inside each
