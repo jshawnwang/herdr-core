@@ -9,6 +9,7 @@
 #
 #   https://github.com/jshawnwang/herdr-core/releases/download/dev/herdr-core-linux-aarch64.tar.gz
 #   https://github.com/jshawnwang/herdr-core/releases/download/dev/herdr-core-linux-x86_64.tar.gz
+#   https://github.com/jshawnwang/herdr-core/releases/download/dev/herdr-core-windows-x86_64.zip
 #
 # It is a prerelease (never "Latest"), never a v* tag, and the
 # binary inside reports the upstream base version; VERSION.txt
@@ -23,7 +24,8 @@
 #
 # Usage: GITHUB_SHA=<sha> sh scripts/publish-fork-dev.sh [dist-dir]
 # Needs: gh (authenticated; in CI GH_TOKEN with contents: write),
-#        both herdr-core-linux-*.tar.gz in dist-dir.
+#        herdr-core-linux-*.tar.gz + herdr-core-windows-x86_64.zip
+#        in dist-dir.
 set -eu
 
 dist="${1:-dist}"
@@ -32,14 +34,15 @@ repo="${GITHUB_REPOSITORY:-jshawnwang/herdr-core}"
 tag="dev"
 asset_x86="herdr-core-linux-x86_64.tar.gz"
 asset_arm="herdr-core-linux-aarch64.tar.gz"
+asset_win="herdr-core-windows-x86_64.zip"
 
-for asset in "$asset_x86" "$asset_arm"; do
+for asset in "$asset_x86" "$asset_arm" "$asset_win"; do
   if [ ! -f "$dist/$asset" ]; then
     echo "publish-fork-dev: missing $dist/$asset" >&2
     exit 1
   fi
 done
-(cd "$dist" && sha256sum "$asset_x86" "$asset_arm" > SHA256SUMS.txt)
+(cd "$dist" && sha256sum "$asset_x86" "$asset_arm" "$asset_win" > SHA256SUMS.txt)
 cat "$dist/SHA256SUMS.txt"
 
 # Base version from the tarball's VERSION.txt, so the notes state
@@ -50,16 +53,19 @@ base=$(tar -xzOf "$dist/$asset_arm" VERSION.txt | sed -n 's/^herdr-core \([0-9][
 notes="$(mktemp)"
 trap 'rm -f "$notes"' EXIT
 cat > "$notes" <<EOF
-Rolling **fork dev** build of herdr-core (\`hc\`), static musl
-linux x86_64 + aarch64, replaced on every build of \`master\`.
+Rolling **fork dev** build of herdr-core (\`hc\`): static musl
+linux x86_64 + aarch64 and windows x86_64 (exe + ConPTY),
+replaced on every build of \`master\`.
 Not a formal release and not an upstream release: it is a
 prerelease, never marked Latest, and no \`v*\` tag is pushed
 from this fork. See \`docs/fork.md\` for the maintenance rules.
 
 - Binary version: \`hc ${base}\` (upstream base version, unchanged)
 - Fork commit: \`${sha}\`
-- Each tarball contains \`herdr-core\`, \`LICENSE\`,
+- Each linux tarball contains \`herdr-core\`, \`LICENSE\`,
   \`THIRD-PARTY-NOTICES\`, and \`VERSION.txt\` (commit + base version)
+- The windows zip contains \`herdr-core.exe\`, \`conpty/\`,
+  \`LICENSE\`, \`THIRD-PARTY-NOTICES/\`, and \`VERSION.txt\`
 
 Download and test (no GitHub login needed):
 
@@ -75,7 +81,7 @@ The \`dev\` tag moves with each build; pin the sha256 and fork
 commit, not just the URL.
 EOF
 
-title="herdr-core fork dev hc ${base} @ ${sha} (musl, rolling)"
+title="herdr-core fork dev hc ${base} @ ${sha} (linux musl + windows, rolling)"
 
 if gh release view "$tag" --repo "$repo" >/dev/null 2>&1; then
   # Replace in place: drop stale assets, clobber-upload the stable
@@ -86,13 +92,13 @@ if gh release view "$tag" --repo "$repo" >/dev/null 2>&1; then
     --jq '.assets[].name' > "$assets_list"
   while IFS= read -r name; do
     case "$name" in
-      "$asset_x86"|"$asset_arm"|SHA256SUMS.txt) ;;
+      "$asset_x86"|"$asset_arm"|"$asset_win"|SHA256SUMS.txt) ;;
       *) gh release delete-asset "$tag" "$name" --repo "$repo" --yes ;;
     esac
   done < "$assets_list"
   rm -f "$assets_list"
   gh release upload "$tag" "$dist/$asset_x86" "$dist/$asset_arm" \
-    "$dist/SHA256SUMS.txt" --repo "$repo" --clobber
+    "$dist/$asset_win" "$dist/SHA256SUMS.txt" --repo "$repo" --clobber
   gh release edit "$tag" --repo "$repo" \
     --title "$title" --notes-file "$notes" --prerelease
   # Force-move the rolling tag; create the ref if it vanished.
@@ -102,7 +108,7 @@ if gh release view "$tag" --repo "$repo" >/dev/null 2>&1; then
     -f ref="refs/tags/${tag}" -f sha="$sha" >/dev/null
 else
   gh release create "$tag" "$dist/$asset_x86" "$dist/$asset_arm" \
-    "$dist/SHA256SUMS.txt" --repo "$repo" --prerelease --latest=false \
+    "$dist/$asset_win" "$dist/SHA256SUMS.txt" --repo "$repo" --prerelease --latest=false \
     --target "$sha" --title "$title" --notes-file "$notes"
 fi
 
@@ -119,7 +125,8 @@ else
   inotes="$(mktemp)"
   cat > "$inotes" <<EOF
 Immutable **fork dev** build of herdr-core (\`hc\`) at fork
-commit \`${sha}\`, static musl linux x86_64 + aarch64. Same
+commit \`${sha}\`: static musl linux x86_64 + aarch64 and
+windows x86_64 (exe + ConPTY). Same
 assets as the rolling \`dev\` prerelease at publish time, but
 this tag never moves and its assets are never replaced, so
 pinned consumers can rely on it. Not a formal release and not
@@ -127,16 +134,18 @@ an upstream release; see \`docs/fork.md\`.
 
 - Binary version: \`hc ${base}\` (upstream base version, unchanged)
 - Fork commit: \`${sha}\`
-- Each tarball contains \`herdr-core\`, \`LICENSE\`,
-  \`THIRD-PARTY-NOTICES\`, and \`VERSION.txt\`
+- Each linux tarball contains \`herdr-core\`, \`LICENSE\`,
+  \`THIRD-PARTY-NOTICES\`, and \`VERSION.txt\`; the windows zip
+  contains \`herdr-core.exe\`, \`conpty/\`, \`LICENSE\`,
+  \`THIRD-PARTY-NOTICES/\`, and \`VERSION.txt\`
 
 Pin this URL plus the tarball/binary sha256 and fork commit,
 and fail closed on mismatch.
 EOF
   gh release create "$itag" "$dist/$asset_x86" "$dist/$asset_arm" \
-    "$dist/SHA256SUMS.txt" --repo "$repo" --prerelease --latest=false \
+    "$dist/$asset_win" "$dist/SHA256SUMS.txt" --repo "$repo" --prerelease --latest=false \
     --target "$sha" \
-    --title "herdr-core fork dev hc ${base} @ ${short} (musl, immutable)" \
+    --title "herdr-core fork dev hc ${base} @ ${short} (linux musl + windows, immutable)" \
     --notes-file "$inotes"
   rm -f "$inotes"
   echo "immutable prerelease created: https://github.com/${repo}/releases/download/${itag}/${asset_arm}"
