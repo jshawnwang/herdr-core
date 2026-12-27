@@ -44,6 +44,10 @@ pub struct Relay {
     /// Counts waits, so a deadline only ends the wait it was set for.
     wait: u64,
     wait_started: bool,
+    /// Inside an over-long `ESC k` title being dropped to its terminator,
+    /// and whether the previous dropped byte was ESC (ST may split chunks).
+    dropping_title: bool,
+    title_esc: bool,
     graphics: graphics::Parser,
     query: u64,
     queries: Vec<(graphics::Key, std::sync::Arc<graphics::Query>)>,
@@ -52,7 +56,7 @@ pub struct Relay {
 
 enum Seq {
     Pending,
-    Done { maybe_query: bool },
+    Done { maybe_query: bool, title: bool },
 }
 
 impl Relay {
@@ -142,6 +146,15 @@ impl Relay {
         let mut run = 0;
         for (i, &b) in input.iter().enumerate() {
             let image = self.graphics.push(b);
+            if self.dropping_title {
+                // Over-long ESC k title: swallow to ST/BEL, print nothing.
+                if self.title_esc && b == b'\\' || b == BEL {
+                    self.dropping_title = false;
+                }
+                self.title_esc = b == ESC && self.dropping_title;
+                run = i + 1;
+                continue;
+            }
             if self.held.is_empty() {
                 if b == ESC {
                     pass(screen, &mut out, &input[run..i]);
@@ -150,9 +163,26 @@ impl Relay {
                 continue;
             }
             self.held.push(b);
-            if let Seq::Done { maybe_query } = self.judge() {
+            if let Seq::Done { maybe_query, title } = self.judge() {
                 let seq = std::mem::take(&mut self.held);
-                if maybe_query {
+                if title {
+                    // ESC k <title> ST (screen/tmux window title, refs
+                    // herdr-rtui#729): the screen parser prints the payload
+                    // as text, so re-emit it as OSC 2 for screen and
+                    // viewers alike. Over the cap it is dropped to its
+                    // terminator instead of leaking the tail as text.
+                    let ended = seq.last() == Some(&BEL) || seq.ends_with(b"\x1b\\");
+                    if ended {
+                        let end = seq.len() - if seq.last() == Some(&BEL) { 1 } else { 2 };
+                        let mut osc = b"\x1b]2;".to_vec();
+                        osc.extend(seq[2..end].iter().filter(|b| **b >= 0x20 && **b != 0x7f));
+                        osc.push(BEL);
+                        pass(screen, &mut out, &osc);
+                    } else {
+                        self.dropping_title = true;
+                        self.title_esc = seq.last() == Some(&ESC);
+                    }
+                } else if maybe_query {
                     let before = screen.pending_responses();
                     screen.write(&seq);
                     if screen.pending_responses() == before {
@@ -206,7 +236,45 @@ impl Relay {
         formats: [bool; 2],
     ) -> (Vec<u8>, Option<(usize, crate::viewers::RecoveryPaints)>) {
         let mut bytes = std::mem::take(&mut self.held);
-        bytes.extend_from_slice(input);
+        if self.dropping_title {
+            // Still inside a dropped ESC k title: consume to ST/BEL first.
+            // A split ST may straddle the feed/feed_to_ground boundary:
+            // the previous chunk ended on ESC, this one starts with a backslash.
+            let mut rest = input;
+            if self.title_esc && rest.first() == Some(&b'\\') {
+                rest = &rest[1..];
+                self.dropping_title = false;
+                self.title_esc = false;
+                bytes.extend_from_slice(rest);
+            } else if rest.is_empty() {
+                return (Vec::new(), None);
+            } else {
+                loop {
+                    let Some(at) = rest.iter().position(|b| *b == BEL || *b == ESC) else {
+                        self.title_esc = false;
+                        return (Vec::new(), None);
+                    };
+                    if rest[at] == BEL {
+                        rest = &rest[at + 1..];
+                        break;
+                    }
+                    if at + 1 >= rest.len() {
+                        self.title_esc = true;
+                        return (Vec::new(), None);
+                    }
+                    if rest[at + 1] == b'\\' {
+                        rest = &rest[at + 2..];
+                        break;
+                    }
+                    rest = &rest[at + 1..];
+                }
+                self.dropping_title = false;
+                self.title_esc = false;
+                bytes.extend_from_slice(rest);
+            }
+        } else {
+            bytes.extend_from_slice(input);
+        }
         let Some(n) = screen.write_until_ground(&bytes) else {
             return (bytes, None);
         };
@@ -221,7 +289,11 @@ impl Relay {
 
     /// Writes a half-received sequence to the screen (before a snapshot).
     pub fn flush(&mut self, screen: &mut Screen) {
-        screen.write(&std::mem::take(&mut self.held));
+        let held = std::mem::take(&mut self.held);
+        // A partial ESC k title would print its payload (refs #729).
+        if !held.starts_with(b"\x1bk") {
+            screen.write(&held);
+        }
     }
 
     fn judge(&self) -> Seq {
@@ -230,9 +302,9 @@ impl Relay {
         match h.get(1) {
             None => Seq::Pending,
             Some(b'[') if h.len() > 2 && (0x40..=0x7e).contains(&last) => {
-                Seq::Done { maybe_query: b"cnpqtu".contains(&last) }
+                Seq::Done { maybe_query: b"cnpqtu".contains(&last), title: false }
             }
-            Some(b'[') if h.len() > MAX_CSI => Seq::Done { maybe_query: false },
+            Some(b'[') if h.len() > MAX_CSI => Seq::Done { maybe_query: false, title: false },
             Some(b'[') => Seq::Pending,
             Some(b']') | Some(b'P') => {
                 let ended = last == BEL && h[1] == b']' || h.ends_with(b"\x1b\\") && h.len() > 3;
@@ -242,14 +314,19 @@ impl Relay {
                         b']' => body.contains(&b'?'),
                         _ => body.starts_with(b"$q") || body.starts_with(b"+q"),
                     };
-                    Seq::Done { maybe_query: query }
+                    Seq::Done { maybe_query: query, title: false }
                 } else if h.len() > MAX_STRING {
-                    Seq::Done { maybe_query: false }
+                    Seq::Done { maybe_query: false, title: false }
                 } else {
                     Seq::Pending
                 }
             }
-            Some(_) => Seq::Done { maybe_query: false },
+            // ESC k <title> ST/BEL: a string sequence, not a 2-byte escape.
+            Some(b'k') => {
+                let ended = last == BEL || h.ends_with(b"\x1b\\") && h.len() > 3;
+                if ended || h.len() > MAX_STRING { Seq::Done { maybe_query: false, title: true } } else { Seq::Pending }
+            }
+            Some(_) => Seq::Done { maybe_query: false, title: false },
         }
     }
 }
@@ -522,6 +599,70 @@ mod tests {
             assert!(wait.is_some(), "{command:?}: placement starts a wait");
             assert_eq!(relay.answered(&viewer.feed(b"\x1b_Gi=31;ENOENT: image not found\x1b\\")), b"\x1b[?62;22c");
         }
+    }
+
+    #[test]
+    fn screen_title_sequence_sets_title_and_never_prints() {
+        // Cloud Shell PS1 under tmux: ESC k cloudshell ESC \\ after `$ `
+        // (refs herdr-rtui#729). Payload must not reach screen or viewers.
+        for split in [false, true] {
+            let mut screen = Screen::new(80, 24, 1 << 20);
+            let mut relay = Relay::default();
+            let input = b"user@cloudshell:~$ \x1bkcloudshell\x1b\\pwd\r\n";
+            let out =
+                if split { feed_bytewise(&mut relay, &mut screen, input) } else { relay.feed(&mut screen, input) };
+            assert_eq!(
+                String::from_utf8_lossy(&out),
+                "user@cloudshell:~$ \x1b]2;cloudshell\x07pwd\r\n",
+                "split={split}"
+            );
+            assert_eq!(screen.title(), "cloudshell");
+            let text = screen.plain_text();
+            assert!(text.contains("user@cloudshell:~$ pwd"), "{text:?}");
+            assert!(!text.contains("$ cloudshell"), "payload printed: {text:?}");
+        }
+        // BEL-terminated and empty titles; control bytes cannot inject OSC.
+        let mut screen = Screen::new(80, 24, 1 << 20);
+        let mut relay = Relay::default();
+        relay.feed(&mut screen, b"a\x1bk(proj)\x07b\x1bk\x1b\\c\x1bkx\x1b]52;c;AAAA\x1b\\d");
+        assert_eq!(screen.title(), "x]52;c;AAAA");
+        assert!(screen.plain_text().contains("abcd"), "{:?}", screen.plain_text());
+    }
+
+    #[test]
+    fn overlong_or_unterminated_title_never_prints() {
+        let mut screen = Screen::new(80, 24, 1 << 20);
+        let mut relay = Relay::default();
+        let mut input = b"a\x1bk".to_vec();
+        input.extend(vec![b'A'; MAX_STRING + 100]);
+        // ST split across chunks, then real text.
+        let out1 = relay.feed(&mut screen, &input);
+        let out2 = relay.feed(&mut screen, b"tail\x1b");
+        let out3 = relay.feed(&mut screen, b"\\b");
+        assert_eq!([out1, out2, out3].concat(), b"ab");
+        assert!(!screen.plain_text().contains('A'), "{:?}", screen.plain_text());
+        // Unterminated at flush (snapshot): payload stays out of the screen.
+        relay.feed(&mut screen, b"\x1bkpartial");
+        relay.flush(&mut screen);
+        assert!(!screen.plain_text().contains("partial"), "{:?}", screen.plain_text());
+    }
+
+    #[test]
+    fn overlong_title_split_st_across_feed_to_ground_keeps_following_text() {
+        // Reviewer probe: over-cap title, chunk ends on ESC, next chunk
+        // arrives via feed_to_ground starting with the ST backslash.
+        let mut screen = Screen::new(80, 24, 1 << 20);
+        let mut relay = Relay::default();
+        let mut input = b"a\x1bk".to_vec();
+        input.extend(vec![b'A'; MAX_STRING + 100]);
+        input.push(ESC);
+        assert_eq!(relay.feed(&mut screen, &input), b"a");
+        let (out, _) = relay.feed_to_ground(&mut screen, b"\\hello", [false, false]);
+        assert_eq!(out, b"hello");
+        assert!(screen.plain_text().contains("ahello"), "{:?}", screen.plain_text());
+        // Dropping is disarmed: later text and BEL pass through normally.
+        assert_eq!(relay.feed(&mut screen, b" world\x07"), b" world\x07");
+        assert!(screen.plain_text().contains("ahello world"), "{:?}", screen.plain_text());
     }
 
     #[test]

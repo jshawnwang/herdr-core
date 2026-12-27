@@ -81,7 +81,8 @@ fn env(
     token: &str,
     cwd: &str,
 ) -> BTreeMap<String, String> {
-    let hc_own = ["HC_TERMINAL_ID", crate::sweep::VAR, crate::sweep::RUNTIME];
+    // Not tmux either (refs herdr-rtui#729); explicit extra may re-add.
+    let hc_own = ["HC_TERMINAL_ID", crate::sweep::VAR, crate::sweep::RUNTIME, "TMUX", "TMUX_PANE"];
     let mut env: BTreeMap<String, String> = base
         .into_iter()
         .filter(|(k, _)| !crate::api::IDENTITY_VARS.contains(&k.as_str()) && !hc_own.contains(&k.as_str()))

@@ -279,7 +279,11 @@ pub(crate) fn child_env(base: BTreeMap<String, String>, extra: BTreeMap<String, 
         .into_iter()
         .filter(|(k, _)| {
             identity_key(k).is_none()
-                && !["HC_TERMINAL_ID", crate::sweep::VAR, crate::sweep::RUNTIME].contains(&k.as_str())
+                // A pane is not tmux: inherited TMUX/TMUX_PANE make shells
+                // emit tmux-only sequences (ESC k title, refs herdr-rtui#729).
+                // An explicit client override below may still set them.
+                && !["HC_TERMINAL_ID", crate::sweep::VAR, crate::sweep::RUNTIME, "TMUX", "TMUX_PANE"]
+                    .contains(&k.as_str())
         })
         .collect();
     env.insert("TERM".into(), "xterm-256color".into());
@@ -319,6 +323,16 @@ mod tests {
             assert_eq!(env["TERM_PROGRAM"], "ghostty");
             assert_eq!(env["TERM_PROGRAM_VERSION"], expected);
         }
+    }
+
+    #[test]
+    fn child_env_drops_inherited_tmux_marks() {
+        let base = [("TMUX".into(), "/tmp/tmux-1000/default,1,0".into()), ("TMUX_PANE".into(), "%1".into())].into();
+        let env = super::child_env(base, Default::default());
+        assert!(!env.contains_key("TMUX") && !env.contains_key("TMUX_PANE"), "{env:?}");
+        // Explicit client override is the caller's choice and stays.
+        let extra = [("TMUX".into(), "explicit".into())].into();
+        assert_eq!(super::child_env(Default::default(), extra)["TMUX"], "explicit");
     }
 
     #[test]
