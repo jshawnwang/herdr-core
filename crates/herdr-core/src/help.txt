@@ -45,6 +45,18 @@ Sharing
   share pair <invite> <code>  guest exchanges code for a token and joins
                               (local: --endpoint <path> --pairing <id>)
   share pairing-revoke <id>   cancel a live pairing code
+  pairing create --label L --blob-file F [--source-ip <ip>]
+                              generic pairing session: opaque blob exchange,
+                              no terminal access, no guest token; 4-digit
+                              code once, 5m, one-time (LAN invite with
+                              --source-ip, else local endpoint only)
+  pairing status|revoke <id>  session state (guest blob only after
+                              confirm) / close it, blob dropped
+  pairing exchange <invite> <code> --blob-file F
+                              guest: code + blob for host blob + confirm
+                              token (local: --endpoint <path> --pairing <id>)
+  pairing confirm <invite> <confirm_token>
+                              guest accepts: releases blob, closes session
 
 No terminal
   exec [--on m] <cmd>         run it, print exactly what it wrote, exit with its code

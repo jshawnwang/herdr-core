@@ -151,6 +151,30 @@ and revoke/expiry/pane-exit kill it. Core keeps only a salted
 verifier in memory; the code is never logged or listed. The pairing
 invite carries no secret — send the code separately.
 
+Generic pairing sessions exchange opaque blobs under human consent
+with no terminal access at all — a session is not a share: no scope,
+mode or terminal, and no guest token is minted.
+
+```sh
+hc pairing create --label alice --blob-file host.blob --source-ip 192.168.1.50 --json
+hc pairing exchange 'hc-pair://192.168.1.20:51234/<id>?fp=<fp>' 1234 --blob-file guest.blob --json
+hc pairing confirm 'hc-pair://192.168.1.20:51234/<id>?fp=<fp>' <confirm_token>
+hc pairing status <id> --json   # guest blob appears only after confirm
+hc pairing revoke <id>          # close it; exchanged blob dropped
+```
+
+Blobs are opaque (base64 in the API, raw bytes in `--blob-file`,
+16 KiB cap; core never parses or logs them). Same code rules as share
+pairing: bound to one session and source IP (or the local endpoint
+when `--source-ip` is omitted), 5-minute expiry, one-time, 5 wrong
+codes invalidate, code sent only inside fingerprint-verified TLS.
+Two phases: exchange returns the host blob plus a one-time
+source-bound confirm token and parks the guest blob where the host
+cannot see it; only confirm releases it. Decline, expiry and revoke
+mean the host receives nothing and the listeners close. The pairing
+endpoint allows exactly `pairing.exchange` and `pairing.confirm` —
+terminal list/attach/read, share methods and token hello are denied.
+
 Many shares can run at once (different panes to different people, or the
 same pane to several guests); each is isolated with its own token, mode
 and expiry. The guest joins the share endpoint with the token and can

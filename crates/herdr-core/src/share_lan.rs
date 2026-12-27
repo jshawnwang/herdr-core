@@ -357,6 +357,112 @@ pub fn pair_local(endpoint: &std::path::Path, pairing_id: &str, code: &str) -> R
     Ok(Paired { token, joined: Joined { hello, terminals } })
 }
 
+/// A parsed `hc-pair://` generic pairing invite. No secret inside: it
+/// names the listener, pairing session and certificate fingerprint.
+/// The 4-digit code is the secret and travels separately, never
+/// inside this string.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionInvite {
+    pub addr: SocketAddr,
+    pub pairing_id: String,
+    pub fingerprint: [u8; 32],
+}
+
+pub fn session_invite_string(addr: SocketAddr, pairing_id: &str, fingerprint: &[u8; 32]) -> String {
+    format!("hc-pair://{addr}/{pairing_id}?fp={}", fingerprint_hex(fingerprint))
+}
+
+pub fn parse_session_invite(text: &str) -> Result<SessionInvite, RpcError> {
+    let bad = || {
+        RpcError::new(
+            "usage",
+            "not an hc-pair invite",
+            "paste the whole hc-pair://… invite the host gave you, then the 4-digit code",
+        )
+    };
+    let rest = text.trim().strip_prefix("hc-pair://").ok_or_else(bad)?;
+    let (authority, rest) = rest.split_once('/').ok_or_else(bad)?;
+    let addr: SocketAddr = authority.parse().map_err(|_| bad())?;
+    let (pairing_id, query) = rest.split_once('?').ok_or_else(bad)?;
+    if pairing_id.is_empty() || pairing_id.len() > 64 || !pairing_id.chars().all(|c| c.is_ascii_alphanumeric()) {
+        return Err(bad());
+    }
+    let mut fp = None;
+    for pair in query.split('&') {
+        match pair.split_once('=') {
+            Some(("fp", value)) => fp = parse_fingerprint(value),
+            _ => return Err(bad()),
+        }
+    }
+    Ok(SessionInvite { addr, pairing_id: pairing_id.to_string(), fingerprint: fp.ok_or_else(bad)? })
+}
+
+/// `hc pairing exchange` (LAN): verify the fingerprint in the TLS
+/// handshake, then — and only then — send the code and guest blob.
+/// Returns the exchange result (host blob + confirm token).
+pub fn session_exchange_lan(
+    invite: &SessionInvite,
+    code: &str,
+    guest_blob_b64: &str,
+) -> Result<serde_json::Value, RpcError> {
+    let mut reader = tls_reader(invite.addr, invite.fingerprint)?;
+    let result = rpc(
+        &mut reader,
+        1,
+        "pairing.exchange",
+        serde_json::json!({"pairing": invite.pairing_id, "code": code, "guest_blob": guest_blob_b64}),
+    )?;
+    reader.get_mut().conn.send_close_notify();
+    Ok(result)
+}
+
+/// `hc pairing confirm` (LAN): same fingerprint pinning; the confirm
+/// token is sent only inside verified TLS.
+pub fn session_confirm_lan(invite: &SessionInvite, confirm_token: &str) -> Result<serde_json::Value, RpcError> {
+    let mut reader = tls_reader(invite.addr, invite.fingerprint)?;
+    let result = rpc(
+        &mut reader,
+        1,
+        "pairing.confirm",
+        serde_json::json!({"pairing": invite.pairing_id, "confirm_token": confirm_token}),
+    )?;
+    reader.get_mut().conn.send_close_notify();
+    Ok(result)
+}
+
+/// `hc pairing exchange` (local endpoint): exchange on the session's
+/// local socket, where the binding source is the local endpoint itself.
+pub fn session_exchange_local(
+    endpoint: &std::path::Path,
+    pairing_id: &str,
+    code: &str,
+    guest_blob_b64: &str,
+) -> Result<serde_json::Value, RpcError> {
+    let stream = crate::platform::connect(endpoint).map_err(|e| {
+        RpcError::new("unavailable", format!("cannot reach the pairing endpoint {}: {e}", endpoint.display()), "")
+    })?;
+    let mut reader = BufReader::new(stream);
+    rpc(
+        &mut reader,
+        1,
+        "pairing.exchange",
+        serde_json::json!({"pairing": pairing_id, "code": code, "guest_blob": guest_blob_b64}),
+    )
+}
+
+/// `hc pairing confirm` (local endpoint).
+pub fn session_confirm_local(
+    endpoint: &std::path::Path,
+    pairing_id: &str,
+    confirm_token: &str,
+) -> Result<serde_json::Value, RpcError> {
+    let stream = crate::platform::connect(endpoint).map_err(|e| {
+        RpcError::new("unavailable", format!("cannot reach the pairing endpoint {}: {e}", endpoint.display()), "")
+    })?;
+    let mut reader = BufReader::new(stream);
+    rpc(&mut reader, 1, "pairing.confirm", serde_json::json!({"pairing": pairing_id, "confirm_token": confirm_token}))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -399,6 +505,24 @@ mod tests {
             "hc-share-pair://192.168.1.20:51234/abc123?fp=00&pairing=x&token=y",
         ] {
             assert!(parse_pairing_invite(junk).is_err(), "{junk}");
+        }
+    }
+
+    #[test]
+    fn session_invite_round_trips_without_a_secret() {
+        let fp = [5u8; 32];
+        let text = session_invite_string("192.168.1.20:51234".parse().unwrap(), "pair42", &fp);
+        assert_eq!(text, format!("hc-pair://192.168.1.20:51234/pair42?fp={}", "05".repeat(32)));
+        let parsed = parse_session_invite(&text).unwrap();
+        assert_eq!(parsed.pairing_id, "pair42");
+        assert_eq!(parsed.fingerprint, fp);
+        for junk in [
+            "",
+            "hc-share-pair://192.168.1.20:51234/abc123?fp=00&pairing=x",
+            "hc-pair://192.168.1.20:51234/pair42?fp=00&token=y",
+            "hc-pair://192.168.1.20:51234/../etc?fp=00",
+        ] {
+            assert!(parse_session_invite(junk).is_err(), "{junk}");
         }
     }
 

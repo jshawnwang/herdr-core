@@ -1279,3 +1279,137 @@ pub struct SharePairingExchangeResult {
     /// The minted normal per-guest capability token, shown once.
     pub token: String,
 }
+
+/// Create a generic pairing session: opaque blob exchange under human
+/// consent, no terminal scope, no guest token. Local host only. The
+/// host blob is base64 (core never parses it; 16 KiB cap decoded).
+#[derive(Deserialize, JsonSchema)]
+pub struct PairingCreateParams {
+    /// Label for the session, named in audit (default "guest").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    /// The host's opaque blob, base64. At most 16 KiB decoded.
+    pub host_blob: String,
+    /// Bound guest source IP for LAN exchange; the result then carries
+    /// an `hc-pair://…` invite. Omit to bind the local endpoint only
+    /// (LAN sources then denied).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_ip: Option<String>,
+    /// Interface IP for the LAN TLS listener (only with `source_ip`).
+    /// Default: the source IP itself when it is loopback, else a
+    /// private LAN IPv4 address of this host (never 0.0.0.0).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bind: Option<String>,
+    /// Session lifetime, at most 300 (default 300). Shorter only; the
+    /// whole exchange + confirm must finish inside it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl_seconds: Option<u64>,
+}
+
+/// One pairing session as the host sees it. Never carries the code,
+/// the confirm token, or an unconfirmed guest blob.
+#[derive(Serialize, JsonSchema, Clone)]
+pub struct PairingSessionInfo {
+    pub id: String,
+    pub label: String,
+    /// "pending" | "exchanged-unconfirmed" | "confirmed" | "expired"
+    /// | "revoked".
+    pub state: String,
+    /// Bound source IP; null means the local endpoint only.
+    pub source_ip: Option<String>,
+    /// The session's local endpoint socket path.
+    pub endpoint: String,
+    pub created_ms: u64,
+    pub expires_ms: u64,
+    pub remaining_ms: u64,
+    pub attempts_left: u8,
+    /// Confirmed only: the guest's opaque blob, base64, released by
+    /// the guest's confirm. Absent in every other state.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub guest_blob: Option<String>,
+    /// Confirmed only: where the guest exchanged from (LAN peer IP;
+    /// absent means the local endpoint).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub guest_source: Option<String>,
+}
+
+#[derive(Serialize, JsonSchema)]
+pub struct PairingCreateResult {
+    pub pairing: PairingSessionInfo,
+    /// The 4-digit code, shown once. Core keeps only a salted verifier.
+    pub code: String,
+    /// LAN only: pairing invite (`hc-pair://…`, no secret: it names
+    /// the listener, session and certificate fingerprint; the code is
+    /// the secret and travels separately).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub invite: Option<String>,
+    /// The session's local endpoint for same-machine exchange.
+    pub endpoint: String,
+    pub expires_ms: u64,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct PairingStatusParams {
+    /// The pairing id, or an unambiguous prefix of it.
+    pub pairing: String,
+}
+
+#[derive(Serialize, JsonSchema)]
+pub struct PairingStatusResult {
+    pub pairing: PairingSessionInfo,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct PairingRevokeParams {
+    /// The pairing id, or an unambiguous prefix of it.
+    pub pairing: String,
+}
+
+#[derive(Serialize, JsonSchema)]
+pub struct PairingRevokeResult {
+    pub revoked: PairingSessionInfo,
+}
+
+/// Exchange on the session endpoint only: the 4-digit code plus the
+/// guest's opaque blob (base64, 16 KiB cap). The endpoint and the
+/// connection's source are the binding; params cannot widen it.
+#[derive(Deserialize, JsonSchema)]
+pub struct PairingExchangeParams {
+    /// The pairing id from the invite.
+    pub pairing: String,
+    /// The 4-digit code the host gave you (a secret, one-time).
+    pub code: String,
+    /// The guest's opaque blob, base64. Parked unreleased until
+    /// confirm; the host cannot see it before then.
+    pub guest_blob: String,
+}
+
+#[derive(Serialize, JsonSchema)]
+pub struct PairingExchangeResult {
+    pub pairing: String,
+    /// The host's opaque blob, base64, for the guest human to inspect
+    /// before confirming.
+    pub host_blob: String,
+    /// One-time, source-bound confirm token, shown once. Core keeps
+    /// only its hash; it grants nothing but this confirm.
+    pub confirm_token: String,
+    pub expires_ms: u64,
+}
+
+/// Confirm on the session endpoint only, after the guest human
+/// accepts the host blob. Releases the guest blob to the host and
+/// closes the session.
+#[derive(Deserialize, JsonSchema)]
+pub struct PairingConfirmParams {
+    /// The pairing id from the invite.
+    pub pairing: String,
+    /// The confirm token from exchange (a secret, one-time).
+    pub confirm_token: String,
+}
+
+#[derive(Serialize, JsonSchema)]
+pub struct PairingConfirmResult {
+    pub pairing: String,
+    /// Always "confirmed" on success.
+    pub state: String,
+}
