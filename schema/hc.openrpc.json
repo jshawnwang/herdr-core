@@ -1219,6 +1219,177 @@
         ],
         "type": "object"
       },
+      "PairingConfirmResult": {
+        "properties": {
+          "pairing": {
+            "type": "string"
+          },
+          "state": {
+            "description": "Always \"confirmed\" on success.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "pairing",
+          "state"
+        ],
+        "type": "object"
+      },
+      "PairingCreateResult": {
+        "properties": {
+          "code": {
+            "description": "The 4-digit code, shown once. Core keeps only a salted verifier.",
+            "type": "string"
+          },
+          "endpoint": {
+            "description": "The session's local endpoint for same-machine exchange.",
+            "type": "string"
+          },
+          "expires_ms": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "invite": {
+            "description": "LAN only: pairing invite (`hc-pair://…`, no secret: it names\nthe listener, session and certificate fingerprint; the code is\nthe secret and travels separately).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "pairing": {
+            "$ref": "#/components/schemas/PairingSessionInfo"
+          }
+        },
+        "required": [
+          "pairing",
+          "code",
+          "endpoint",
+          "expires_ms"
+        ],
+        "type": "object"
+      },
+      "PairingExchangeResult": {
+        "properties": {
+          "confirm_token": {
+            "description": "One-time, source-bound confirm token, shown once. Core keeps\nonly its hash; it grants nothing but this confirm.",
+            "type": "string"
+          },
+          "expires_ms": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "host_blob": {
+            "description": "The host's opaque blob, base64, for the guest human to inspect\nbefore confirming.",
+            "type": "string"
+          },
+          "pairing": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "pairing",
+          "host_blob",
+          "confirm_token",
+          "expires_ms"
+        ],
+        "type": "object"
+      },
+      "PairingRevokeResult": {
+        "properties": {
+          "revoked": {
+            "$ref": "#/components/schemas/PairingSessionInfo"
+          }
+        },
+        "required": [
+          "revoked"
+        ],
+        "type": "object"
+      },
+      "PairingSessionInfo": {
+        "description": "One pairing session as the host sees it. Never carries the code,\nthe confirm token, or an unconfirmed guest blob.",
+        "properties": {
+          "attempts_left": {
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "created_ms": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "endpoint": {
+            "description": "The session's local endpoint socket path.",
+            "type": "string"
+          },
+          "expires_ms": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "guest_blob": {
+            "description": "Confirmed only: the guest's opaque blob, base64, released by\nthe guest's confirm. Absent in every other state.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "guest_source": {
+            "description": "Confirmed only: where the guest exchanged from (LAN peer IP;\nabsent means the local endpoint).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "type": "string"
+          },
+          "label": {
+            "type": "string"
+          },
+          "remaining_ms": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "source_ip": {
+            "description": "Bound source IP; null means the local endpoint only.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "state": {
+            "description": "\"pending\" | \"exchanged-unconfirmed\" | \"confirmed\" | \"expired\"\n| \"revoked\".",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "label",
+          "state",
+          "endpoint",
+          "created_ms",
+          "expires_ms",
+          "remaining_ms",
+          "attempts_left"
+        ],
+        "type": "object"
+      },
+      "PairingStatusResult": {
+        "properties": {
+          "pairing": {
+            "$ref": "#/components/schemas/PairingSessionInfo"
+          }
+        },
+        "required": [
+          "pairing"
+        ],
+        "type": "object"
+      },
       "PendingInviteSummary": {
         "properties": {
           "admin": {
@@ -6850,6 +7021,294 @@
         "name": "result",
         "schema": {
           "$ref": "#/components/schemas/SharePointerResult"
+        }
+      }
+    },
+    {
+      "description": "Create a generic pairing session: opaque blob exchange (base64, 16 KiB cap, never parsed or logged) under human consent, no terminal scope, no guest token. Bound to a source IP (LAN TLS invite) or the local endpoint, 5-minute expiry, one-time 4-digit code shown once. Local only.",
+      "errors": [
+        {
+          "code": -32602,
+          "data": {
+            "kind": "invalid_params"
+          },
+          "message": "invalid_params"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "denied"
+          },
+          "message": "denied"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "unavailable"
+          },
+          "message": "unavailable"
+        }
+      ],
+      "name": "pairing.create",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "Interface IP for the LAN TLS listener (only with `source_ip`).\nDefault: the source IP itself when it is loopback, else a\nprivate LAN IPv4 address of this host (never 0.0.0.0).",
+          "name": "bind",
+          "required": false,
+          "schema": {
+            "description": "Interface IP for the LAN TLS listener (only with `source_ip`).\nDefault: the source IP itself when it is loopback, else a\nprivate LAN IPv4 address of this host (never 0.0.0.0).",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "The host's opaque blob, base64. At most 16 KiB decoded.",
+          "name": "host_blob",
+          "required": true,
+          "schema": {
+            "description": "The host's opaque blob, base64. At most 16 KiB decoded.",
+            "type": "string"
+          }
+        },
+        {
+          "description": "Label for the session, named in audit (default \"guest\").",
+          "name": "label",
+          "required": false,
+          "schema": {
+            "description": "Label for the session, named in audit (default \"guest\").",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "Bound guest source IP for LAN exchange; the result then carries\nan `hc-pair://…` invite. Omit to bind the local endpoint only\n(LAN sources then denied).",
+          "name": "source_ip",
+          "required": false,
+          "schema": {
+            "description": "Bound guest source IP for LAN exchange; the result then carries\nan `hc-pair://…` invite. Omit to bind the local endpoint only\n(LAN sources then denied).",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "Session lifetime, at most 300 (default 300). Shorter only; the\nwhole exchange + confirm must finish inside it.",
+          "name": "ttl_seconds",
+          "required": false,
+          "schema": {
+            "description": "Session lifetime, at most 300 (default 300). Shorter only; the\nwhole exchange + confirm must finish inside it.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/PairingCreateResult"
+        }
+      }
+    },
+    {
+      "description": "One pairing session as the host sees it: pending, exchanged-unconfirmed, confirmed (guest blob released), expired or revoked. Never the code, confirm token or an unconfirmed guest blob. Local only.",
+      "errors": [
+        {
+          "code": -32602,
+          "data": {
+            "kind": "invalid_params"
+          },
+          "message": "invalid_params"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "not_found"
+          },
+          "message": "not_found"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "denied"
+          },
+          "message": "denied"
+        }
+      ],
+      "name": "pairing.status",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "The pairing id, or an unambiguous prefix of it.",
+          "name": "pairing",
+          "required": true,
+          "schema": {
+            "description": "The pairing id, or an unambiguous prefix of it.",
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/PairingStatusResult"
+        }
+      }
+    },
+    {
+      "description": "Revoke a live pairing session: its listeners close and any exchanged guest blob is dropped unreleased. Local only.",
+      "errors": [
+        {
+          "code": -32602,
+          "data": {
+            "kind": "invalid_params"
+          },
+          "message": "invalid_params"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "not_found"
+          },
+          "message": "not_found"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "denied"
+          },
+          "message": "denied"
+        }
+      ],
+      "name": "pairing.revoke",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "The pairing id, or an unambiguous prefix of it.",
+          "name": "pairing",
+          "required": true,
+          "schema": {
+            "description": "The pairing id, or an unambiguous prefix of it.",
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/PairingRevokeResult"
+        }
+      }
+    },
+    {
+      "description": "On a pairing-session endpoint only: exchange the 4-digit code once, with the guest blob, for the host blob plus a one-time confirm token. Bound to that session and the connection source; grants no terminal access and mints no token. Cross-session/cross-source/expired/used codes are denied.",
+      "errors": [
+        {
+          "code": -32602,
+          "data": {
+            "kind": "invalid_params"
+          },
+          "message": "invalid_params"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "denied"
+          },
+          "message": "denied"
+        }
+      ],
+      "name": "pairing.exchange",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "The 4-digit code the host gave you (a secret, one-time).",
+          "name": "code",
+          "required": true,
+          "schema": {
+            "description": "The 4-digit code the host gave you (a secret, one-time).",
+            "type": "string"
+          }
+        },
+        {
+          "description": "The guest's opaque blob, base64. Parked unreleased until\nconfirm; the host cannot see it before then.",
+          "name": "guest_blob",
+          "required": true,
+          "schema": {
+            "description": "The guest's opaque blob, base64. Parked unreleased until\nconfirm; the host cannot see it before then.",
+            "type": "string"
+          }
+        },
+        {
+          "description": "The pairing id from the invite.",
+          "name": "pairing",
+          "required": true,
+          "schema": {
+            "description": "The pairing id from the invite.",
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/PairingExchangeResult"
+        }
+      }
+    },
+    {
+      "description": "On a pairing-session endpoint only: confirm after accepting the host blob. Releases the guest blob to the host and closes the session. The confirm token is one-time and source-bound.",
+      "errors": [
+        {
+          "code": -32602,
+          "data": {
+            "kind": "invalid_params"
+          },
+          "message": "invalid_params"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "denied"
+          },
+          "message": "denied"
+        }
+      ],
+      "name": "pairing.confirm",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "The confirm token from exchange (a secret, one-time).",
+          "name": "confirm_token",
+          "required": true,
+          "schema": {
+            "description": "The confirm token from exchange (a secret, one-time).",
+            "type": "string"
+          }
+        },
+        {
+          "description": "The pairing id from the invite.",
+          "name": "pairing",
+          "required": true,
+          "schema": {
+            "description": "The pairing id from the invite.",
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/PairingConfirmResult"
         }
       }
     },
