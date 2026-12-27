@@ -29,6 +29,7 @@ pub const FEATURES: &[&str] = &[
     crate::share::FEATURE,
     crate::share::POINTER_FEATURE,
     crate::share::PAIRING_FEATURE,
+    crate::pairing::FEATURE,
     "reach_events",
 ];
 
@@ -78,6 +79,10 @@ pub struct Call<'a> {
     /// source IP (LAN peer; None = local socket). Pairing exchange is
     /// bound to both; params cannot widen either.
     pub share_endpoint: Option<(String, Option<std::net::IpAddr>)>,
+    /// The pairing-session endpoint this connection arrived on, if
+    /// any, and its source IP (LAN peer; None = local socket).
+    /// Exchange and confirm are bound to both.
+    pub pairing_endpoint: Option<(String, Option<std::net::IpAddr>)>,
 }
 
 impl std::ops::Deref for Call<'_> {
@@ -251,6 +256,21 @@ methods! { Ctx<'_>;
     "share.pointer" => share_pointer, SharePointerParams => SharePointerResult,
         "Pointer presence on a share: move/ping/highlight/clear in cell coordinates, relayed as pointer events to that share's guests and the host. Presence only, never program input. Pointer-mode guests and the host (naming the share) may publish; view guests are denied.",
         errors ["invalid_params", "not_found", "denied", "unavailable"];
+    "pairing.create" => pairing_create, PairingCreateParams => PairingCreateResult,
+        "Create a generic pairing session: opaque blob exchange (base64, 16 KiB cap, never parsed or logged) under human consent, no terminal scope, no guest token. Bound to a source IP (LAN TLS invite) or the local endpoint, 5-minute expiry, one-time 4-digit code shown once. Local only.",
+        errors ["invalid_params", "denied", "unavailable"];
+    "pairing.status" => pairing_status, PairingStatusParams => PairingStatusResult,
+        "One pairing session as the host sees it: pending, exchanged-unconfirmed, confirmed (guest blob released), expired or revoked. Never the code, confirm token or an unconfirmed guest blob. Local only.",
+        errors ["invalid_params", "not_found", "denied"];
+    "pairing.revoke" => pairing_revoke, PairingRevokeParams => PairingRevokeResult,
+        "Revoke a live pairing session: its listeners close and any exchanged guest blob is dropped unreleased. Local only.",
+        errors ["invalid_params", "not_found", "denied"];
+    "pairing.exchange" => pairing_exchange, PairingExchangeParams => PairingExchangeResult,
+        "On a pairing-session endpoint only: exchange the 4-digit code once, with the guest blob, for the host blob plus a one-time confirm token. Bound to that session and the connection source; grants no terminal access and mints no token. Cross-session/cross-source/expired/used codes are denied.",
+        errors ["invalid_params", "denied"];
+    "pairing.confirm" => pairing_confirm, PairingConfirmParams => PairingConfirmResult,
+        "On a pairing-session endpoint only: confirm after accepting the host blob. Releases the guest blob to the host and closes the session. The confirm token is one-time and source-bound.",
+        errors ["invalid_params", "denied"];
     "rpc.discover" => rpc_discover, Empty => serde_json::Value,
         "The whole API as an OpenRPC document: every method with its params, result and errors in JSON Schema.",
         errors [];
@@ -298,6 +318,7 @@ async fn hello(core: Ctx<'_>, p: HelloParams) -> Result<HelloResult, RpcError> {
                 crate::share::FEATURE,
                 crate::share::POINTER_FEATURE,
                 crate::share::PAIRING_FEATURE,
+                crate::pairing::FEATURE,
             ]
             .iter()
             .map(|m| m.to_string())
@@ -1150,8 +1171,18 @@ fn grant_info(core: Ctx<'_>, grant: &crate::share::Grant) -> ShareGrantInfo {
 /// Share management is the host's alone: local endpoint, never a guest,
 /// never a peer or network line.
 fn require_share_host(core: Ctx<'_>) -> Result<(), RpcError> {
+    require_local_host(core, "shares")
+}
+
+/// Pairing-session management is the host's alone, like share
+/// management: local endpoint, never a guest, peer or network line.
+fn require_pairing_host(core: Ctx<'_>) -> Result<(), RpcError> {
+    require_local_host(core, "pairing sessions")
+}
+
+fn require_local_host(core: Ctx<'_>, what: &str) -> Result<(), RpcError> {
     if !matches!(core.principal, crate::access::Principal::Local) || from_afar(core) {
-        return Err(RpcError::new("denied", "manage shares from this core's console", ""));
+        return Err(RpcError::new("denied", format!("manage {what} from this core's console"), ""));
     }
     Ok(())
 }
@@ -1523,6 +1554,184 @@ async fn share_pointer(core: Ctx<'_>, p: SharePointerParams) -> Result<SharePoin
         x2: presence.x2,
         y2: presence.y2,
     })
+}
+
+fn blob_b64(blob: &[u8]) -> String {
+    use base64::Engine;
+    base64::engine::general_purpose::STANDARD.encode(blob)
+}
+
+fn blob_unb64(text: &str, whose: &str) -> Result<Vec<u8>, RpcError> {
+    use base64::Engine;
+    // Cap the encoded length too, so a huge string is refused before
+    // it is decoded into memory.
+    if text.len() > crate::pairing::BLOB_CAP.div_ceil(3) * 4 + 4 {
+        return Err(RpcError::invalid_params(format!(
+            "{whose} blob is over the {}-byte cap",
+            crate::pairing::BLOB_CAP
+        )));
+    }
+    base64::engine::general_purpose::STANDARD
+        .decode(text)
+        .map_err(|_| RpcError::invalid_params(format!("{whose} blob must be base64")))
+}
+
+fn pairing_session_info(core: &Core, session: &crate::pairing::Session) -> PairingSessionInfo {
+    let endpoint =
+        core.lock().pairing_endpoints.get(&session.id).map(|(path, _)| path.display().to_string()).unwrap_or_default();
+    PairingSessionInfo {
+        id: session.id.clone(),
+        label: session.label.clone(),
+        state: session.state.as_str().into(),
+        source_ip: session.source_ip.map(|ip| ip.to_string()),
+        endpoint,
+        created_ms: session.created_ms,
+        expires_ms: session.expires_ms,
+        remaining_ms: session.remaining_ms(),
+        attempts_left: session.attempts_left(),
+        guest_blob: session.released_guest_blob().map(blob_b64),
+        guest_source: (session.state == crate::pairing::State::Confirmed)
+            .then(|| session.guest_source.map(|ip| ip.to_string()))
+            .flatten(),
+    }
+}
+
+async fn pairing_create(core: Ctx<'_>, p: PairingCreateParams) -> Result<PairingCreateResult, RpcError> {
+    require_pairing_host(core)?;
+    let label = p.label.as_deref().unwrap_or("guest");
+    if label.is_empty() || label.len() > 64 || label.chars().any(char::is_control) {
+        return Err(RpcError::invalid_params("label must be 1-64 printable characters"));
+    }
+    let host_blob = blob_unb64(&p.host_blob, "host")?;
+    let parse_ip = |text: &str, what: &str| {
+        text.parse::<std::net::IpAddr>()
+            .map_err(|_| RpcError::invalid_params(format!("{what} must be an IP address, not {text:?}")))
+    };
+    let source_ip = p.source_ip.as_deref().map(|t| parse_ip(t, "source_ip")).transpose()?;
+    if source_ip.is_some_and(|ip| ip.is_unspecified()) {
+        return Err(RpcError::invalid_params("source_ip must name the guest's IP, not 0.0.0.0/::"));
+    }
+    // LAN is opt-in by naming the guest source; resolve the bind
+    // before creating anything, so a bad bind leaves no session.
+    let lan_bind = match source_ip {
+        Some(source) => {
+            let bind = match &p.bind {
+                Some(text) => parse_ip(text, "bind")?,
+                None if source.is_loopback() => source,
+                None => crate::share_lan::pick_lan_ip().await.ok_or_else(|| {
+                    RpcError::new(
+                        "unavailable",
+                        "no private LAN IPv4 address found to bind",
+                        "name one explicitly: hc pairing create --bind <ip>",
+                    )
+                })?,
+            };
+            if bind.is_unspecified() {
+                return Err(RpcError::invalid_params(
+                    "bind must name one interface IP, not 0.0.0.0/:: (a pairing listener serves one network)",
+                ));
+            }
+            Some(bind)
+        }
+        None => {
+            if p.bind.is_some() {
+                return Err(RpcError::invalid_params("bind only applies with source_ip"));
+            }
+            None
+        }
+    };
+    let (session, code) = core.lock().pairings.create(label, host_blob, source_ip, p.ttl_seconds, now_ms())?;
+    // The endpoint is the session: if it cannot listen, there is none.
+    if let Err(e) = crate::server::spawn_pairing_endpoint(core.core.clone(), &session.id) {
+        core.lock().pairings.remove(&session.id);
+        return Err(RpcError::new("unavailable", format!("pairing endpoint could not listen: {e}"), ""));
+    }
+    let invite = match lan_bind {
+        Some(bind) => match crate::server::spawn_pairing_lan(core.core.clone(), &session.id, bind) {
+            Ok((addr, fingerprint)) => Some(crate::share_lan::session_invite_string(addr, &session.id, &fingerprint)),
+            Err(e) => {
+                crate::server::close_pairing(core.core, &session.id, "pairing LAN listener could not start");
+                core.lock().pairings.remove(&session.id);
+                return Err(RpcError::new(
+                    "unavailable",
+                    format!("pairing LAN listener could not listen on {bind}: {e}"),
+                    "",
+                ));
+            }
+        },
+        None => None,
+    };
+    let info = pairing_session_info(core, &session);
+    Ok(PairingCreateResult {
+        endpoint: info.endpoint.clone(),
+        expires_ms: session.expires_ms,
+        pairing: info,
+        code,
+        invite,
+    })
+}
+
+async fn pairing_status(core: Ctx<'_>, p: PairingStatusParams) -> Result<PairingStatusResult, RpcError> {
+    require_pairing_host(core)?;
+    let session = core.lock().pairings.status(&p.pairing)?;
+    if matches!(session.state, crate::pairing::State::Expired | crate::pairing::State::Revoked) {
+        crate::server::close_pairing(core.core, &session.id, "pairing ended");
+    }
+    Ok(PairingStatusResult { pairing: pairing_session_info(core, &session) })
+}
+
+async fn pairing_revoke(core: Ctx<'_>, p: PairingRevokeParams) -> Result<PairingRevokeResult, RpcError> {
+    require_pairing_host(core)?;
+    let session = core.lock().pairings.revoke(&p.pairing)?;
+    crate::server::close_pairing(core.core, &session.id, "pairing revoked by host");
+    Ok(PairingRevokeResult { revoked: pairing_session_info(core, &session) })
+}
+
+/// The session endpoint this connection arrived on, or a plain deny:
+/// exchange/confirm exist nowhere else, and params cannot widen it.
+fn pairing_endpoint_of(core: Ctx<'_>) -> Result<(String, Option<std::net::IpAddr>), RpcError> {
+    if !matches!(core.principal, crate::access::Principal::PairingSession { .. }) {
+        return Err(RpcError::new("denied", "pairing exchange and confirm happen on the pairing endpoint", ""));
+    }
+    core.pairing_endpoint
+        .clone()
+        .ok_or_else(|| RpcError::new("denied", "pairing exchange and confirm happen on the pairing endpoint", ""))
+}
+
+async fn pairing_exchange(core: Ctx<'_>, p: PairingExchangeParams) -> Result<PairingExchangeResult, RpcError> {
+    let (endpoint_id, source_ip) = pairing_endpoint_of(core)?;
+    let guest_blob = blob_unb64(&p.guest_blob, "guest")?;
+    let exchanged = core.lock().pairings.exchange(&endpoint_id, &p.pairing, &p.code, guest_blob, source_ip, now_ms());
+    if exchanged.is_err() {
+        close_ended_pairing(core, &endpoint_id);
+    }
+    let (host_blob, confirm_token) = exchanged?;
+    let expires_ms = core.lock().pairings.status(&endpoint_id).map(|s| s.expires_ms).unwrap_or(0);
+    Ok(PairingExchangeResult { pairing: endpoint_id, host_blob: blob_b64(&host_blob), confirm_token, expires_ms })
+}
+
+/// Invalidation/expiry inside exchange or confirm ends the session;
+/// its listeners close with it, not at the next sweep.
+fn close_ended_pairing(core: Ctx<'_>, pairing_id: &str) {
+    if let Ok(session) = core.lock().pairings.status(pairing_id)
+        && matches!(session.state, crate::pairing::State::Expired | crate::pairing::State::Revoked)
+    {
+        crate::server::close_pairing(core.core, pairing_id, "pairing ended");
+    }
+}
+
+async fn pairing_confirm(core: Ctx<'_>, p: PairingConfirmParams) -> Result<PairingConfirmResult, RpcError> {
+    let (endpoint_id, source_ip) = pairing_endpoint_of(core)?;
+    let confirmed = core.lock().pairings.confirm(&endpoint_id, &p.pairing, &p.confirm_token, source_ip, now_ms());
+    if confirmed.is_err() {
+        close_ended_pairing(core, &endpoint_id);
+    }
+    let session = confirmed?;
+    // Confirmed: the session is over and its listeners close. This
+    // connection keeps only the exchange/confirm allowlist, and the
+    // ended session denies both.
+    crate::server::close_pairing(core.core, &session.id, "pairing confirmed");
+    Ok(PairingConfirmResult { pairing: session.id, state: session.state.as_str().into() })
 }
 
 async fn rpc_discover(_: Ctx<'_>, _: Empty) -> Result<serde_json::Value, RpcError> {

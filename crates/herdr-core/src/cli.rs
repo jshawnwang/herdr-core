@@ -16,6 +16,7 @@ mod file;
 mod machine;
 mod network;
 mod output;
+mod pairing;
 mod run;
 mod server;
 mod share;
@@ -25,6 +26,7 @@ use file::*;
 use machine::*;
 use network::*;
 use output::*;
+use pairing::*;
 use run::*;
 use server::*;
 use share::*;
@@ -103,6 +105,12 @@ enum Cmd {
     Share {
         #[command(subcommand)]
         action: ShareCmd,
+    },
+    /// Pair with another side: opaque blob exchange under human
+    /// consent, no terminal access, no guest token.
+    Pairing {
+        #[command(subcommand)]
+        action: PairingCmd,
     },
     /// Sign in to Herdr Cloud to start or attach your encrypted device network.
     #[command(hide = true)]
@@ -679,6 +687,7 @@ fn run(cmd: Option<Cmd>, json: bool, asked: bool) -> Result<Option<Out>, RpcErro
         Cmd::Machine { action } => machine(&paths, action, call)?,
         Cmd::Tailscale { action } => tailscale(&paths, action)?,
         Cmd::Share { action } => share(action, call)?,
+        Cmd::Pairing { action } => pairing(action, call)?,
         Cmd::File { action } => match file(action, asked, call)? {
             Some(out) => out,
             None => return Ok(None),
@@ -911,6 +920,11 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("share pairing", "share.pairing_create"),
     ("share pairing-revoke", "share.pairing_revoke"),
     ("share pair", "share.pairing_exchange"),
+    ("pairing create", "pairing.create"),
+    ("pairing status", "pairing.status"),
+    ("pairing revoke", "pairing.revoke"),
+    ("pairing exchange", "pairing.exchange"),
+    ("pairing confirm", "pairing.confirm"),
 ];
 /// Methods without a command: handshake, opaque document storage, and the
 /// pieces of a put between cores.

@@ -188,6 +188,14 @@ pub enum Principal {
     Pairing {
         share_id: String,
     },
+    /// An unauthenticated connection on a generic pairing-session
+    /// endpoint. It may call exactly `pairing.exchange` then
+    /// `pairing.confirm` on that session; everything else — terminal
+    /// list/attach/read, share methods, token hello — is denied, and
+    /// no token is ever minted for it.
+    PairingSession {
+        pairing_id: String,
+    },
 }
 
 impl Principal {
@@ -344,6 +352,7 @@ pub fn authorize(principal: &Principal, method: &str, _params: &Value, routed: b
                 || method == "server.restart"
                 || method.starts_with("network.")
                 || method.starts_with("share.")
+                || method.starts_with("pairing.")
                 || (method.starts_with("machine.") && method != "machine.exec" && method != "machine.list");
             if denied {
                 return Err(format!("{method} is unavailable over a tailscale line"));
@@ -366,6 +375,13 @@ pub fn authorize(principal: &Principal, method: &str, _params: &Value, routed: b
                 Ok(())
             } else {
                 Err(format!("{method} needs a guest token; a pairing code only exchanges for one"))
+            }
+        }
+        Principal::PairingSession { .. } => {
+            if !routed && matches!(method, "pairing.exchange" | "pairing.confirm") {
+                Ok(())
+            } else {
+                Err(format!("{method} is not available on a pairing endpoint; it only exchanges blobs"))
             }
         }
     }
@@ -440,6 +456,34 @@ mod tests {
             assert!(authorize(&pairing, no, &json!({}), false).is_err(), "{no}");
         }
         assert!(authorize(&pairing, "share.pairing_exchange", &json!({}), true).is_err(), "never routed");
+        // A pairing session: exchange + confirm only, nothing else, and
+        // share pairing cannot cross into it (or it into share pairing).
+        let session = Principal::PairingSession { pairing_id: "p1".into() };
+        for ok in ["pairing.exchange", "pairing.confirm"] {
+            assert!(authorize(&session, ok, &json!({}), false).is_ok(), "{ok}");
+            assert!(authorize(&session, ok, &json!({}), true).is_err(), "{ok} never routed");
+            assert!(authorize(&pairing, ok, &json!({}), false).is_err(), "share pairing cannot {ok}");
+            assert!(authorize(&guest, ok, &json!({}), false).is_err(), "guest cannot {ok}");
+        }
+        for no in [
+            "hello",
+            "terminal.list",
+            "terminal.get",
+            "terminal.attach",
+            "terminal.read",
+            "events.subscribe",
+            "share.pointer",
+            "share.create",
+            "share.pairing_exchange",
+            "pairing.create",
+            "pairing.status",
+            "pairing.revoke",
+            "machine.exec",
+            "server.stop",
+        ] {
+            assert!(authorize(&session, no, &json!({}), false).is_err(), "{no}");
+        }
+        assert!(authorize(&peer, "pairing.create", &json!({}), false).is_err(), "pairing management is local only");
         assert!(PairingCode::parse("0123").is_some());
         assert!(PairingCode::parse("hcs_token").is_none(), "a token is not a code");
         assert!(PairingCode::parse("123").is_none() && PairingCode::parse("12345").is_none());

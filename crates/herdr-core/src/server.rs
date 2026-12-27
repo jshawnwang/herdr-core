@@ -87,7 +87,9 @@ pub fn serve() -> io::Result<()> {
             for entry in entries.flatten() {
                 let name = entry.file_name();
                 let name = name.to_string_lossy();
-                if name.starts_with(&format!("{stem}.share-")) && name.ends_with(".sock") {
+                if (name.starts_with(&format!("{stem}.share-")) || name.starts_with(&format!("{stem}.pair-")))
+                    && name.ends_with(".sock")
+                {
                     platform::remove_endpoint(&entry.path());
                 }
             }
@@ -155,6 +157,15 @@ pub fn serve() -> io::Result<()> {
             platform::remove_endpoint(&path);
         }
         for (_, (_, _, task)) in core.lock().share_lan.drain() {
+            task.abort();
+        }
+        let pairing_paths: Vec<_> =
+            core.lock().pairing_endpoints.drain().map(|(_, (path, task))| (path, task)).collect();
+        for (path, task) in pairing_paths {
+            task.abort();
+            platform::remove_endpoint(&path);
+        }
+        for (_, (_, _, task)) in core.lock().pairing_lan.drain() {
             task.abort();
         }
         finish(&core).await
@@ -234,6 +245,13 @@ pub enum Endpoint {
     /// A share endpoint plus the connection source: LAN peer IP, or
     /// `None` for the local socket. Pairing exchange binds to both.
     Share {
+        id: String,
+        peer: Option<std::net::IpAddr>,
+    },
+    /// A generic pairing session's endpoint plus the connection
+    /// source: LAN peer IP, or `None` for the local socket. Exchange
+    /// and confirm bind to both; nothing else is available here.
+    Pairing {
         id: String,
         peer: Option<std::net::IpAddr>,
     },
@@ -353,6 +371,134 @@ pub fn spawn_share_lan(
     Ok((addr, fingerprint))
 }
 
+/// A pairing session's local socket, beside the core socket like a
+/// share endpoint's.
+pub fn pairing_endpoint_path(core: &Core, pairing_id: &str) -> std::path::PathBuf {
+    let socket = &core.paths.socket;
+    let stem = socket.file_stem().and_then(|s| s.to_str()).unwrap_or("core");
+    socket.with_file_name(format!("{stem}.pair-{pairing_id}.sock"))
+}
+
+/// Starts a pairing session's local endpoint listener. The endpoint is
+/// the session: if it cannot listen, there is no session.
+pub fn spawn_pairing_endpoint(core: Arc<Core>, pairing_id: &str) -> io::Result<()> {
+    let path = pairing_endpoint_path(&core, pairing_id);
+    if path.as_os_str().len() > platform::MAX_SOCKET_PATH {
+        return Err(io::Error::other(format!("pairing endpoint path too long: {}", path.display())));
+    }
+    let bound = AsyncListener::bind(&path)?;
+    let mut listener = AsyncListener::serve(bound)?;
+    let id = pairing_id.to_string();
+    let accept_core = core.clone();
+    let task = tokio::spawn(async move {
+        loop {
+            match listener.accept().await {
+                Ok((read, write)) => {
+                    tokio::spawn(connection(
+                        accept_core.clone(),
+                        read,
+                        write,
+                        Endpoint::Pairing { id: id.clone(), peer: None },
+                    ));
+                }
+                Err(err) => {
+                    eprintln!("core: pairing {id} accept failed: {err}");
+                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                }
+            }
+        }
+    });
+    core.lock().pairing_endpoints.insert(pairing_id.to_string(), (path, task.abort_handle()));
+    Ok(())
+}
+
+/// Starts a pairing session's LAN TLS listener: one listener, one
+/// self-signed certificate and one invite per session, bound to the
+/// chosen interface IP on an ephemeral port. Connections land on the
+/// same `Endpoint::Pairing` dispatch as the local socket, so the code
+/// and confirm token are only ever sent inside fingerprint-verified
+/// TLS. Returns the bound address and certificate fingerprint.
+pub fn spawn_pairing_lan(
+    core: Arc<Core>,
+    pairing_id: &str,
+    bind: std::net::IpAddr,
+) -> io::Result<(std::net::SocketAddr, [u8; 32])> {
+    let (config, fingerprint) = crate::share_lan::server_config(bind)?;
+    let bound = std::net::TcpListener::bind((bind, 0))?;
+    bound.set_nonblocking(true)?;
+    let addr = bound.local_addr()?;
+    let acceptor = tokio_rustls::TlsAcceptor::from(config);
+    let id = pairing_id.to_string();
+    let accept_core = core.clone();
+    let task = tokio::spawn(async move {
+        let listener = match tokio::net::TcpListener::from_std(bound) {
+            Ok(listener) => listener,
+            Err(err) => {
+                eprintln!("core: pairing {id} LAN listener failed: {err}");
+                return;
+            }
+        };
+        loop {
+            match listener.accept().await {
+                Ok((stream, peer)) => {
+                    let acceptor = acceptor.clone();
+                    let conn_core = accept_core.clone();
+                    let conn_id = id.clone();
+                    tokio::spawn(async move {
+                        match tokio::time::timeout(std::time::Duration::from_secs(10), acceptor.accept(stream)).await {
+                            Ok(Ok(tls)) => {
+                                eprintln!("core: pairing {conn_id} LAN connection from {peer}");
+                                let (read, write) = platform::tls_split(tls);
+                                let _ = connection(
+                                    conn_core,
+                                    read,
+                                    write,
+                                    Endpoint::Pairing { id: conn_id, peer: Some(peer.ip()) },
+                                )
+                                .await;
+                            }
+                            Ok(Err(err)) => {
+                                eprintln!("core: pairing {conn_id} LAN TLS handshake from {peer} failed: {err}");
+                            }
+                            Err(_) => {
+                                eprintln!("core: pairing {conn_id} LAN TLS handshake from {peer} timed out");
+                            }
+                        }
+                    });
+                }
+                Err(err) => {
+                    eprintln!("core: pairing {id} LAN accept failed: {err}");
+                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                }
+            }
+        }
+    });
+    core.lock().pairing_lan.insert(pairing_id.to_string(), (addr, fingerprint, task.abort_handle()));
+    eprintln!("core: pairing {pairing_id} LAN TLS listening on {addr}");
+    Ok((addr, fingerprint))
+}
+
+/// Closes a pairing session's listeners (confirm, revoke, expiry or
+/// invalidation). Existing connections keep only the exchange/confirm
+/// allowlist, and the ended session denies both.
+pub fn close_pairing(core: &Arc<Core>, pairing_id: &str, reason: &str) {
+    let (endpoint, lan) = {
+        let mut st = core.lock();
+        (st.pairing_endpoints.remove(pairing_id), st.pairing_lan.remove(pairing_id))
+    };
+    if endpoint.is_none() && lan.is_none() {
+        return;
+    }
+    if let Some((path, task)) = endpoint {
+        task.abort();
+        platform::remove_endpoint(&path);
+    }
+    if let Some((_, _, task)) = lan {
+        task.abort();
+    }
+    eprintln!("core: pairing {pairing_id} endpoint closed: {reason}");
+}
+
 /// Closes a share's endpoint and cuts its guests, with the honest reason
 /// (host revoke, expiry and pane-exit stay distinct in guest message and
 /// audit). New joins are refused because the listener is gone.
@@ -468,6 +614,10 @@ pub fn sweep_shares(core: &Arc<Core>) {
         }
     }
     core.lock().share_conns.retain(|(_, conn)| !conn.gone.load(std::sync::atomic::Ordering::SeqCst));
+    let expired_pairings = core.lock().pairings.take_expired();
+    for pairing_id in expired_pairings {
+        close_pairing(core, &pairing_id, "pairing expired");
+    }
 }
 
 /// A connection starts in plain mode (one JSON-RPC message per line);
@@ -1118,19 +1268,40 @@ async fn handle(
                 }
                 Ok(guest)
             }
+            Endpoint::Pairing { id: pairing_id, .. } => {
+                // Exactly two methods, no hello, no token: the session
+                // principal can only exchange blobs and confirm.
+                if matches!(method.as_str(), "pairing.exchange" | "pairing.confirm") {
+                    return Ok(crate::access::Principal::PairingSession { pairing_id: pairing_id.clone() });
+                }
+                Err(RpcError::new(
+                    "denied",
+                    format!("{method} is not available on a pairing endpoint"),
+                    "a pairing session only exchanges blobs; it grants no terminal access",
+                ))
+            }
         }
     })();
     let principal = match auth {
         Ok(principal) => principal,
         Err(e) => return reply(rpc::response(request["id"].clone(), Err(e))),
     };
-    let guest = principal.is_guest() || matches!(principal, crate::access::Principal::Pairing { .. });
+    let guest = principal.is_guest()
+        || matches!(
+            principal,
+            crate::access::Principal::Pairing { .. } | crate::access::Principal::PairingSession { .. }
+        );
 
     let share_endpoint = match endpoint {
         Endpoint::Share { id, peer } => Some((id.clone(), *peer)),
-        Endpoint::Main => None,
+        _ => None,
     };
-    let call = api::Call { core, conn, peer, tailscale, plain, can_wait: true, principal, share_endpoint };
+    let pairing_endpoint = match endpoint {
+        Endpoint::Pairing { id, peer } => Some((id.clone(), *peer)),
+        _ => None,
+    };
+    let call =
+        api::Call { core, conn, peer, tailscale, plain, can_wait: true, principal, share_endpoint, pairing_endpoint };
     let params = if guest { params } else { crate::remote::from_peer(core, conn, params) };
     let network = conn.is_some_and(|conn| conn.network);
     let admin_invite =

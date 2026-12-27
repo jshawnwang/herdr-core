@@ -129,6 +129,14 @@ pub struct State {
     pub share_lan: HashMap<String, (std::net::SocketAddr, [u8; 32], tokio::task::AbortHandle)>,
     /// Framed guest connections by share id, so revoke/expiry can cut them.
     pub share_conns: Vec<(String, Arc<crate::wire::Conn>)>,
+    /// Live generic pairing sessions (in memory only; a restart ends
+    /// them all, and no blob is ever persisted).
+    pub pairings: crate::pairing::Sessions,
+    /// Each pairing session's local endpoint: socket path + accept task.
+    pub pairing_endpoints: HashMap<String, (PathBuf, tokio::task::AbortHandle)>,
+    /// Each LAN pairing session's TLS listener: address, certificate
+    /// fingerprint and accept task. Closes with the session.
+    pub pairing_lan: HashMap<String, (std::net::SocketAddr, [u8; 32], tokio::task::AbortHandle)>,
 }
 
 pub struct Link {

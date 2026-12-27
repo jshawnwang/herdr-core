@@ -1017,6 +1017,7 @@ async fn from_machine(
                     can_wait: !restricted,
                     principal: crate::share::Principal::Callback,
                     share_endpoint: None,
+                    pairing_endpoint: None,
                 };
                 crate::api::dispatch(&call, method, params).await
             }
