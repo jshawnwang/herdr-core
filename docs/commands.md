@@ -55,6 +55,18 @@ Sharing
   share pair <invite> <code>  guest exchanges code for a token and joins
                               (local: --endpoint <path> --pairing <id>)
   share pairing-revoke <id>   cancel a live pairing code
+  pairing create --label L --blob-file F [--source-ip <ip>]
+                              generic pairing session: opaque blob exchange,
+                              no terminal access, no guest token; 4-digit
+                              code once, 5m, one-time (LAN invite with
+                              --source-ip, else local endpoint only)
+  pairing status|revoke <id>  session state (guest blob only after
+                              confirm) / close it, blob dropped
+  pairing exchange <invite> <code> --blob-file F
+                              guest: code + blob for host blob + confirm
+                              token (local: --endpoint <path> --pairing <id>)
+  pairing confirm <invite> <confirm_token>
+                              guest accepts: releases blob, closes session
 
 No terminal
   exec [--on m] <cmd>         run it, print exactly what it wrote, exit with its code
@@ -457,6 +469,112 @@ Arguments:
 Options:
       --json  JSON output even in a terminal
   -h, --help  Print help
+```
+
+## hc pairing
+
+```text
+Pair with another side: opaque blob exchange under human consent, no terminal access, no guest token
+
+Usage: hc pairing [OPTIONS] <COMMAND>
+
+Commands:
+  create    Create a pairing session with your blob file: prints the 4-digit code once (5 minutes, one-time). With --source-ip the guest joins over LAN TLS from that IP via the printed invite; without it the session is local-endpoint only
+  status    Show a pairing session: pending, exchanged-unconfirmed, confirmed (guest blob released), expired or revoked
+  revoke    Revoke a live pairing session: listeners close, any exchanged guest blob is dropped unreleased
+  exchange  Exchange the code plus your blob file for the host blob and a confirm token. LAN: fingerprint verified before the code is sent. Nothing is released to the host until you confirm
+  confirm   Confirm after accepting the host blob: releases your blob to the host and closes the session
+  help      Print this message or the help of the given subcommand(s)
+
+Options:
+      --json  JSON output even in a terminal
+  -h, --help  Print help
+```
+
+## hc pairing confirm
+
+```text
+Confirm after accepting the host blob: releases your blob to the host and closes the session
+
+Usage: hc pairing confirm [OPTIONS] <INVITE> [CONFIRM_TOKEN]
+
+Arguments:
+  <INVITE>         The hc-pair://… invite — or, with --endpoint/--pairing for a local session, the confirm token itself
+  [CONFIRM_TOKEN]  The confirm token from exchange (a secret, one-time). Omit only in the --endpoint form, where it comes first
+
+Options:
+      --endpoint <ENDPOINT>  Local pairing endpoint socket (instead of a LAN invite)
+      --json                 JSON output even in a terminal
+      --pairing <PAIRING>    Pairing id (with --endpoint)
+  -h, --help                 Print help
+```
+
+## hc pairing create
+
+```text
+Create a pairing session with your blob file: prints the 4-digit code once (5 minutes, one-time). With --source-ip the guest joins over LAN TLS from that IP via the printed invite; without it the session is local-endpoint only
+
+Usage: hc pairing create [OPTIONS] --blob-file <BLOB_FILE>
+
+Options:
+      --json                   JSON output even in a terminal
+      --label <LABEL>          Label for the session, named in audit [default: guest]
+      --blob-file <BLOB_FILE>  Your opaque blob file (at most 16 KiB; core never parses it)
+      --source-ip <SOURCE_IP>  Guest source IP the session is bound to (LAN). Omit to bind the local endpoint only
+      --bind <BIND>            Interface IP for the LAN TLS listener (only with --source-ip; default: loopback source binds itself, else a private LAN IPv4 address of this host; never 0.0.0.0)
+      --ttl <TTL>              Session lifetime in seconds, at most 300 (default 300)
+  -h, --help                   Print help
+```
+
+## hc pairing exchange
+
+```text
+Exchange the code plus your blob file for the host blob and a confirm token. LAN: fingerprint verified before the code is sent. Nothing is released to the host until you confirm
+
+Usage: hc pairing exchange [OPTIONS] --blob-file <BLOB_FILE> <INVITE> [CODE]
+
+Arguments:
+  <INVITE>  The hc-pair://… invite (no secret) — or, with --endpoint/--pairing for a local session, the code itself
+  [CODE]    The 4-digit code the host gave you (a secret, one-time). Omit only in the --endpoint form, where it comes first
+
+Options:
+      --blob-file <BLOB_FILE>  Your opaque blob file (at most 16 KiB; core never parses it)
+      --json                   JSON output even in a terminal
+      --blob-out <BLOB_OUT>    Write the host blob (raw bytes) to this file
+      --endpoint <ENDPOINT>    Local pairing endpoint socket (instead of a LAN invite)
+      --pairing <PAIRING>      Pairing id (with --endpoint)
+  -h, --help                   Print help
+```
+
+## hc pairing revoke
+
+```text
+Revoke a live pairing session: listeners close, any exchanged guest blob is dropped unreleased
+
+Usage: hc pairing revoke [OPTIONS] <ID>
+
+Arguments:
+  <ID>  The pairing id, or an unambiguous prefix
+
+Options:
+      --json  JSON output even in a terminal
+  -h, --help  Print help
+```
+
+## hc pairing status
+
+```text
+Show a pairing session: pending, exchanged-unconfirmed, confirmed (guest blob released), expired or revoked
+
+Usage: hc pairing status [OPTIONS] <ID>
+
+Arguments:
+  <ID>  The pairing id, or an unambiguous prefix
+
+Options:
+      --blob-out <BLOB_OUT>  Write the released guest blob (raw bytes) to this file
+      --json                 JSON output even in a terminal
+  -h, --help                 Print help
 ```
 
 ## hc put

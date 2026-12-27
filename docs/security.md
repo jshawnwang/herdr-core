@@ -65,6 +65,15 @@ verifies. Success mints a normal per-guest token; the code alone
 cannot attach, list or point, and replay, cross-share and cross-IP
 presentations are denied. Revoke, expiry and pane-exit kill live
 codes; concurrent codes and shares stay isolated.
+Generic pairing sessions (`hc pairing create --blob-file F`) reuse
+that machinery for a handshake that grants no terminal access: the
+session endpoint allows exactly `pairing.exchange` and
+`pairing.confirm` (terminal list/attach/read, share methods and token
+hello are denied), no guest token is minted, and core never parses or
+logs the opaque blobs (16 KiB cap). The guest blob is released to the
+host only after the guest confirms with a one-time, source-bound
+confirm token; decline, expiry and revoke drop it unreleased and
+close the listeners. Sessions are in memory only.
 
 ## Sessions
 
