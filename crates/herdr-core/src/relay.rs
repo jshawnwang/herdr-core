@@ -238,29 +238,40 @@ impl Relay {
         let mut bytes = std::mem::take(&mut self.held);
         if self.dropping_title {
             // Still inside a dropped ESC k title: consume to ST/BEL first.
+            // A split ST may straddle the feed/feed_to_ground boundary:
+            // the previous chunk ended on ESC, this one starts with a backslash.
             let mut rest = input;
-            loop {
-                let Some(at) = rest.iter().position(|b| *b == BEL || *b == ESC) else {
-                    self.title_esc = false;
-                    return (Vec::new(), None);
-                };
-                if rest[at] == BEL {
+            if self.title_esc && rest.first() == Some(&b'\\') {
+                rest = &rest[1..];
+                self.dropping_title = false;
+                self.title_esc = false;
+                bytes.extend_from_slice(rest);
+            } else if rest.is_empty() {
+                return (Vec::new(), None);
+            } else {
+                loop {
+                    let Some(at) = rest.iter().position(|b| *b == BEL || *b == ESC) else {
+                        self.title_esc = false;
+                        return (Vec::new(), None);
+                    };
+                    if rest[at] == BEL {
+                        rest = &rest[at + 1..];
+                        break;
+                    }
+                    if at + 1 >= rest.len() {
+                        self.title_esc = true;
+                        return (Vec::new(), None);
+                    }
+                    if rest[at + 1] == b'\\' {
+                        rest = &rest[at + 2..];
+                        break;
+                    }
                     rest = &rest[at + 1..];
-                    break;
                 }
-                if at + 1 >= rest.len() {
-                    self.title_esc = true;
-                    return (Vec::new(), None);
-                }
-                if rest[at + 1] == b'\\' {
-                    rest = &rest[at + 2..];
-                    break;
-                }
-                rest = &rest[at + 1..];
+                self.dropping_title = false;
+                self.title_esc = false;
+                bytes.extend_from_slice(rest);
             }
-            self.dropping_title = false;
-            self.title_esc = false;
-            bytes.extend_from_slice(rest);
         } else {
             bytes.extend_from_slice(input);
         }
@@ -634,6 +645,24 @@ mod tests {
         relay.feed(&mut screen, b"\x1bkpartial");
         relay.flush(&mut screen);
         assert!(!screen.plain_text().contains("partial"), "{:?}", screen.plain_text());
+    }
+
+    #[test]
+    fn overlong_title_split_st_across_feed_to_ground_keeps_following_text() {
+        // Reviewer probe: over-cap title, chunk ends on ESC, next chunk
+        // arrives via feed_to_ground starting with the ST backslash.
+        let mut screen = Screen::new(80, 24, 1 << 20);
+        let mut relay = Relay::default();
+        let mut input = b"a\x1bk".to_vec();
+        input.extend(vec![b'A'; MAX_STRING + 100]);
+        input.push(ESC);
+        assert_eq!(relay.feed(&mut screen, &input), b"a");
+        let (out, _) = relay.feed_to_ground(&mut screen, b"\\hello", [false, false]);
+        assert_eq!(out, b"hello");
+        assert!(screen.plain_text().contains("ahello"), "{:?}", screen.plain_text());
+        // Dropping is disarmed: later text and BEL pass through normally.
+        assert_eq!(relay.feed(&mut screen, b" world\x07"), b" world\x07");
+        assert!(screen.plain_text().contains("ahello world"), "{:?}", screen.plain_text());
     }
 
     #[test]
