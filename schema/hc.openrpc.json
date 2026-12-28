@@ -522,6 +522,303 @@
         ],
         "type": "object"
       },
+      "LogAppendResult": {
+        "properties": {
+          "label": {
+            "type": "string"
+          },
+          "log": {
+            "type": "string"
+          },
+          "member_id": {
+            "type": "string"
+          },
+          "seq": {
+            "description": "Host-assigned sequence number of the appended entry.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "log",
+          "seq",
+          "member_id",
+          "label"
+        ],
+        "type": "object"
+      },
+      "LogCreateResult": {
+        "properties": {
+          "endpoint": {
+            "description": "The log's local endpoint for same-machine members.",
+            "type": "string"
+          },
+          "invite": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "log": {
+            "$ref": "#/components/schemas/LogInfo"
+          }
+        },
+        "required": [
+          "log",
+          "endpoint"
+        ],
+        "type": "object"
+      },
+      "LogDeleteResult": {
+        "properties": {
+          "deleted": {
+            "$ref": "#/components/schemas/LogInfo"
+          }
+        },
+        "required": [
+          "deleted"
+        ],
+        "type": "object"
+      },
+      "LogEntryInfo": {
+        "description": "One log entry. The payload is opaque bytes, base64.",
+        "properties": {
+          "at_ms": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "label": {
+            "type": "string"
+          },
+          "member_id": {
+            "type": "string"
+          },
+          "payload": {
+            "type": "string"
+          },
+          "seq": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "seq",
+          "member_id",
+          "label",
+          "at_ms",
+          "payload"
+        ],
+        "type": "object"
+      },
+      "LogInfo": {
+        "description": "One hosted log as the host sees it.",
+        "properties": {
+          "created_ms": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "endpoint": {
+            "description": "The log's local endpoint socket path.",
+            "type": "string"
+          },
+          "entries": {
+            "description": "Entries in the full history.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "id": {
+            "type": "string"
+          },
+          "invite": {
+            "description": "LAN invite (`hc-log://…`, no secret), when the LAN listener\nis up. Address and fingerprint are per core run; after a\nrestart this is the current invite to redistribute.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "lan": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/LogLanInfo"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "members": {
+            "items": {
+              "$ref": "#/components/schemas/LogMemberInfo"
+            },
+            "type": "array"
+          },
+          "name": {
+            "type": "string"
+          },
+          "next_seq": {
+            "description": "Sequence the next append will get.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "endpoint",
+          "created_ms",
+          "entries",
+          "next_seq",
+          "members"
+        ],
+        "type": "object"
+      },
+      "LogLanInfo": {
+        "description": "The LAN TLS listener of a hosted log, when it has one.",
+        "properties": {
+          "addr": {
+            "type": "string"
+          },
+          "fingerprint": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "addr",
+          "fingerprint"
+        ],
+        "type": "object"
+      },
+      "LogMemberInfo": {
+        "description": "One member of a hosted log as the host sees it. Never the token\nor its hash.",
+        "properties": {
+          "created_ms": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "expires_ms": {
+            "description": "Absent means no expiry (an explicit host choice).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "id": {
+            "type": "string"
+          },
+          "label": {
+            "type": "string"
+          },
+          "revoked": {
+            "type": "boolean"
+          },
+          "source_ip": {
+            "description": "Bound source IP; absent means the token alone authenticates.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "label",
+          "created_ms",
+          "revoked"
+        ],
+        "type": "object"
+      },
+      "LogMemberIssueResult": {
+        "properties": {
+          "endpoint": {
+            "description": "The log's local endpoint for same-machine members.",
+            "type": "string"
+          },
+          "invite": {
+            "description": "LAN invite (no secret), when the log listens on LAN. Send the\ntoken separately; it is presented only inside TLS.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "log": {
+            "type": "string"
+          },
+          "member": {
+            "$ref": "#/components/schemas/LogMemberInfo"
+          },
+          "token": {
+            "description": "The member token, shown once. Core keeps only its hash.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "log",
+          "member",
+          "token",
+          "endpoint"
+        ],
+        "type": "object"
+      },
+      "LogMemberRevokeResult": {
+        "properties": {
+          "log": {
+            "type": "string"
+          },
+          "revoked": {
+            "$ref": "#/components/schemas/LogMemberInfo"
+          }
+        },
+        "required": [
+          "log",
+          "revoked"
+        ],
+        "type": "object"
+      },
+      "LogReadResult": {
+        "properties": {
+          "entries": {
+            "items": {
+              "$ref": "#/components/schemas/LogEntryInfo"
+            },
+            "type": "array"
+          },
+          "log": {
+            "type": "string"
+          },
+          "next_cursor": {
+            "description": "Cursor for the next read: the last sequence returned, or the\ncursor asked with when nothing was returned.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "log",
+          "entries",
+          "next_cursor"
+        ],
+        "type": "object"
+      },
+      "LogStatusResult": {
+        "properties": {
+          "log": {
+            "$ref": "#/components/schemas/LogInfo"
+          }
+        },
+        "required": [
+          "log"
+        ],
+        "type": "object"
+      },
       "LoginSession": {
         "description": "The OS login a process inherited, rather than text restored from its environment.",
         "properties": {
@@ -7309,6 +7606,488 @@
         "name": "result",
         "schema": {
           "$ref": "#/components/schemas/PairingConfirmResult"
+        }
+      }
+    },
+    {
+      "description": "Create a hosted opaque log: a host-owned, host-sequenced append/read log for scoped members, no terminal/pane/layout/core access. Local endpoint always; lan adds a TLS listener with an hc-log invite (no secret). Entries and member token hashes persist across a core restart. Local only.",
+      "errors": [
+        {
+          "code": -32602,
+          "data": {
+            "kind": "invalid_params"
+          },
+          "message": "invalid_params"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "name_taken"
+          },
+          "message": "name_taken"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "denied"
+          },
+          "message": "denied"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "unavailable"
+          },
+          "message": "unavailable"
+        }
+      ],
+      "name": "log.create",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "Interface IP for the LAN TLS listener (only with `lan`).\nDefault: a private LAN IPv4 address of this host (never\n0.0.0.0). Persisted, so a restart listens on the same network.",
+          "name": "bind",
+          "required": false,
+          "schema": {
+            "description": "Interface IP for the LAN TLS listener (only with `lan`).\nDefault: a private LAN IPv4 address of this host (never\n0.0.0.0). Persisted, so a restart listens on the same network.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "Also listen for members over LAN TLS. The result then carries\nan `hc-log://…` invite (no secret; member tokens travel\nseparately and are sent only inside fingerprint-verified TLS).",
+          "name": "lan",
+          "required": false,
+          "schema": {
+            "description": "Also listen for members over LAN TLS. The result then carries\nan `hc-log://…` invite (no secret; member tokens travel\nseparately and are sent only inside fingerprint-verified TLS).",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "Log name, unique on this core (1-64 printable characters).",
+          "name": "name",
+          "required": true,
+          "schema": {
+            "description": "Log name, unique on this core (1-64 printable characters).",
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/LogCreateResult"
+        }
+      }
+    },
+    {
+      "description": "Issue a member token for one named member of one hosted log: at least 256 bits, shown once, hash-only at rest, revocable, no expiry by default (host may set ttl_seconds, at most 365 days), optionally bound to a source IP. The token appends and reads that one log only. Local only.",
+      "errors": [
+        {
+          "code": -32602,
+          "data": {
+            "kind": "invalid_params"
+          },
+          "message": "invalid_params"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "not_found"
+          },
+          "message": "not_found"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "denied"
+          },
+          "message": "denied"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "unavailable"
+          },
+          "message": "unavailable"
+        }
+      ],
+      "name": "log.member_issue",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "Member label, named in entries and audit (default \"member\").",
+          "name": "label",
+          "required": false,
+          "schema": {
+            "description": "Member label, named in entries and audit (default \"member\").",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "The log id, unambiguous prefix, or exact name.",
+          "name": "log",
+          "required": true,
+          "schema": {
+            "description": "The log id, unambiguous prefix, or exact name.",
+            "type": "string"
+          }
+        },
+        {
+          "description": "Bind the token to this source IP; appends and reads from any\nother source (including the local socket) are denied.",
+          "name": "source_ip",
+          "required": false,
+          "schema": {
+            "description": "Bind the token to this source IP; appends and reads from any\nother source (including the local socket) are denied.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "Token lifetime in seconds (default: no expiry; at most 365\ndays when the host sets one).",
+          "name": "ttl_seconds",
+          "required": false,
+          "schema": {
+            "description": "Token lifetime in seconds (default: no expiry; at most 365\ndays when the host sets one).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/LogMemberIssueResult"
+        }
+      }
+    },
+    {
+      "description": "Revoke one hosted log member token by member id or prefix. The log and other members stay up. Local only.",
+      "errors": [
+        {
+          "code": -32602,
+          "data": {
+            "kind": "invalid_params"
+          },
+          "message": "invalid_params"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "not_found"
+          },
+          "message": "not_found"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "denied"
+          },
+          "message": "denied"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "unavailable"
+          },
+          "message": "unavailable"
+        }
+      ],
+      "name": "log.member_revoke",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "The log id, unambiguous prefix, or exact name.",
+          "name": "log",
+          "required": true,
+          "schema": {
+            "description": "The log id, unambiguous prefix, or exact name.",
+            "type": "string"
+          }
+        },
+        {
+          "description": "The member id, or an unambiguous prefix of it.",
+          "name": "member",
+          "required": true,
+          "schema": {
+            "description": "The member id, or an unambiguous prefix of it.",
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/LogMemberRevokeResult"
+        }
+      }
+    },
+    {
+      "description": "Append one opaque payload (base64, 16 KiB cap, never parsed or logged) to a hosted log; core assigns the host sequence. On the log endpoint a member token authenticates; on the main endpoint the local host appends with no token.",
+      "errors": [
+        {
+          "code": -32602,
+          "data": {
+            "kind": "invalid_params"
+          },
+          "message": "invalid_params"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "not_found"
+          },
+          "message": "not_found"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "denied"
+          },
+          "message": "denied"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "unavailable"
+          },
+          "message": "unavailable"
+        }
+      ],
+      "name": "log.append",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "The log id. On the log endpoint it must name that log.",
+          "name": "log",
+          "required": true,
+          "schema": {
+            "description": "The log id. On the log endpoint it must name that log.",
+            "type": "string"
+          }
+        },
+        {
+          "description": "The opaque payload, base64. At most 16 KiB decoded.",
+          "name": "payload",
+          "required": true,
+          "schema": {
+            "description": "The opaque payload, base64. At most 16 KiB decoded.",
+            "type": "string"
+          }
+        },
+        {
+          "description": "Member token (a secret). Required on the log endpoint,\nrefused on the main endpoint.",
+          "name": "token",
+          "required": false,
+          "schema": {
+            "description": "Member token (a secret). Required on the log endpoint,\nrefused on the main endpoint.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/LogAppendResult"
+        }
+      }
+    },
+    {
+      "description": "Read hosted log entries after a cursor in host order, plus the next cursor; cursor 0 is the full log. On the log endpoint a member token authenticates; on the main endpoint the local host reads with no token.",
+      "errors": [
+        {
+          "code": -32602,
+          "data": {
+            "kind": "invalid_params"
+          },
+          "message": "invalid_params"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "not_found"
+          },
+          "message": "not_found"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "denied"
+          },
+          "message": "denied"
+        }
+      ],
+      "name": "log.read",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "Return entries with sequence greater than this (default 0).",
+          "name": "cursor",
+          "required": false,
+          "schema": {
+            "description": "Return entries with sequence greater than this (default 0).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "At most this many entries (default 100, capped at 500).",
+          "name": "limit",
+          "required": false,
+          "schema": {
+            "description": "At most this many entries (default 100, capped at 500).",
+            "format": "uint",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "The log id. On the log endpoint it must name that log.",
+          "name": "log",
+          "required": true,
+          "schema": {
+            "description": "The log id. On the log endpoint it must name that log.",
+            "type": "string"
+          }
+        },
+        {
+          "description": "Member token (a secret). Required on the log endpoint,\nrefused on the main endpoint.",
+          "name": "token",
+          "required": false,
+          "schema": {
+            "description": "Member token (a secret). Required on the log endpoint,\nrefused on the main endpoint.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/LogReadResult"
+        }
+      }
+    },
+    {
+      "description": "One hosted log as the host sees it: endpoint, current LAN invite, entry count, members (never tokens or hashes). Local only.",
+      "errors": [
+        {
+          "code": -32602,
+          "data": {
+            "kind": "invalid_params"
+          },
+          "message": "invalid_params"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "not_found"
+          },
+          "message": "not_found"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "denied"
+          },
+          "message": "denied"
+        }
+      ],
+      "name": "log.status",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "The log id, unambiguous prefix, or exact name.",
+          "name": "log",
+          "required": true,
+          "schema": {
+            "description": "The log id, unambiguous prefix, or exact name.",
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/LogStatusResult"
+        }
+      }
+    },
+    {
+      "description": "Delete a hosted log, its members and its history; its listeners close. Local only.",
+      "errors": [
+        {
+          "code": -32602,
+          "data": {
+            "kind": "invalid_params"
+          },
+          "message": "invalid_params"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "not_found"
+          },
+          "message": "not_found"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "denied"
+          },
+          "message": "denied"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "unavailable"
+          },
+          "message": "unavailable"
+        }
+      ],
+      "name": "log.delete",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "The log id, unambiguous prefix, or exact name.",
+          "name": "log",
+          "required": true,
+          "schema": {
+            "description": "The log id, unambiguous prefix, or exact name.",
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/LogDeleteResult"
         }
       }
     },
