@@ -57,6 +57,21 @@ Sharing
                               token (local: --endpoint <path> --pairing <id>)
   pairing confirm <invite> <confirm_token>
                               guest accepts: releases blob, closes session
+  log create <name> [--lan]   hosted opaque log: host-sequenced
+                              append/read for scoped members, no
+                              terminal access; entries + member
+                              tokens survive a core restart
+  log member <log> --label L  issue a member token once (that log
+                              only; --source-ip binds it, --ttl)
+  log member-revoke <log> <member>
+                              revoke one member token
+  log append <log> --payload-file F
+                              host append (member: --invite <invite>
+                              --token <token>, or --endpoint <path>
+                              --log-id <id> --token <token>)
+  log read <log> [--cursor N] read after cursor, 0 = full history
+                              (member forms as append)
+  log status|delete <log>     members + current invite / delete log
 
 No terminal
   exec [--on m] <cmd>         run it, print exactly what it wrote, exit with its code

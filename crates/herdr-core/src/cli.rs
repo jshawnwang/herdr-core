@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 use std::io::{IsTerminal, Read};
 
 mod file;
+mod log;
 mod machine;
 mod network;
 mod output;
@@ -23,6 +24,7 @@ mod share;
 mod tailscale;
 mod update;
 use file::*;
+use log::*;
 use machine::*;
 use network::*;
 use output::*;
@@ -111,6 +113,13 @@ enum Cmd {
     Pairing {
         #[command(subcommand)]
         action: PairingCmd,
+    },
+    /// Hosted opaque log: host-sequenced append/read for scoped
+    /// members, no terminal access. Entries and member tokens
+    /// survive a core restart.
+    Log {
+        #[command(subcommand)]
+        action: LogCmd,
     },
     /// Sign in to Herdr Cloud to start or attach your encrypted device network.
     #[command(hide = true)]
@@ -688,6 +697,7 @@ fn run(cmd: Option<Cmd>, json: bool, asked: bool) -> Result<Option<Out>, RpcErro
         Cmd::Tailscale { action } => tailscale(&paths, action)?,
         Cmd::Share { action } => share(action, call)?,
         Cmd::Pairing { action } => pairing(action, call)?,
+        Cmd::Log { action } => log(action, call)?,
         Cmd::File { action } => match file(action, asked, call)? {
             Some(out) => out,
             None => return Ok(None),
@@ -925,6 +935,13 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("pairing revoke", "pairing.revoke"),
     ("pairing exchange", "pairing.exchange"),
     ("pairing confirm", "pairing.confirm"),
+    ("log create", "log.create"),
+    ("log member", "log.member_issue"),
+    ("log member-revoke", "log.member_revoke"),
+    ("log append", "log.append"),
+    ("log read", "log.read"),
+    ("log status", "log.status"),
+    ("log delete", "log.delete"),
 ];
 /// Methods without a command: handshake, opaque document storage, and the
 /// pieces of a put between cores.

@@ -463,9 +463,90 @@ pub fn session_confirm_local(
     rpc(&mut reader, 1, "pairing.confirm", serde_json::json!({"pairing": pairing_id, "confirm_token": confirm_token}))
 }
 
+/// A parsed `hc-log://` hosted log invite. No secret inside: it
+/// names the listener, log and certificate fingerprint. The member
+/// token is the secret and travels separately, never inside this
+/// string.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LogInvite {
+    pub addr: SocketAddr,
+    pub log_id: String,
+    pub fingerprint: [u8; 32],
+}
+
+pub fn log_invite_string(addr: SocketAddr, log_id: &str, fingerprint: &[u8; 32]) -> String {
+    format!("hc-log://{addr}/{log_id}?fp={}", fingerprint_hex(fingerprint))
+}
+
+pub fn parse_log_invite(text: &str) -> Result<LogInvite, RpcError> {
+    let bad = || {
+        RpcError::new(
+            "usage",
+            "not an hc-log invite",
+            "paste the whole hc-log://… invite the host gave you, then your member token",
+        )
+    };
+    let rest = text.trim().strip_prefix("hc-log://").ok_or_else(bad)?;
+    let (authority, rest) = rest.split_once('/').ok_or_else(bad)?;
+    let addr: SocketAddr = authority.parse().map_err(|_| bad())?;
+    let (log_id, query) = rest.split_once('?').ok_or_else(bad)?;
+    if log_id.is_empty() || log_id.len() > 64 || !log_id.chars().all(|c| c.is_ascii_alphanumeric()) {
+        return Err(bad());
+    }
+    let mut fp = None;
+    for pair in query.split('&') {
+        match pair.split_once('=') {
+            Some(("fp", value)) => fp = parse_fingerprint(value),
+            _ => return Err(bad()),
+        }
+    }
+    Ok(LogInvite { addr, log_id: log_id.to_string(), fingerprint: fp.ok_or_else(bad)? })
+}
+
+/// Member append/read over LAN: verify the fingerprint in the TLS
+/// handshake, then — and only then — send the member token.
+pub fn log_rpc_lan(invite: &LogInvite, method: &str, params: serde_json::Value) -> Result<serde_json::Value, RpcError> {
+    let mut reader = tls_reader(invite.addr, invite.fingerprint)?;
+    let result = rpc(&mut reader, 1, method, params)?;
+    reader.get_mut().conn.send_close_notify();
+    Ok(result)
+}
+
+/// Member append/read on the log's local socket, where the binding
+/// source is the local endpoint itself.
+pub fn log_rpc_local(
+    endpoint: &std::path::Path,
+    method: &str,
+    params: serde_json::Value,
+) -> Result<serde_json::Value, RpcError> {
+    let stream = crate::platform::connect(endpoint).map_err(|e| {
+        RpcError::new("unavailable", format!("cannot reach the hosted log endpoint {}: {e}", endpoint.display()), "")
+    })?;
+    let mut reader = BufReader::new(stream);
+    rpc(&mut reader, 1, method, params)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn log_invite_round_trips_without_a_secret() {
+        let fp = [3u8; 32];
+        let text = log_invite_string("192.168.1.20:51234".parse().unwrap(), "log42", &fp);
+        assert_eq!(text, format!("hc-log://192.168.1.20:51234/log42?fp={}", "03".repeat(32)));
+        let parsed = parse_log_invite(&text).unwrap();
+        assert_eq!(parsed.log_id, "log42");
+        assert_eq!(parsed.fingerprint, fp);
+        for junk in [
+            "",
+            "hc-pair://192.168.1.20:51234/log42?fp=00",
+            "hc-log://192.168.1.20:51234/log42?fp=00&token=x",
+            "hc-log://192.168.1.20:51234/../etc?fp=00",
+        ] {
+            assert!(parse_log_invite(junk).is_err(), "{junk}");
+        }
+    }
 
     #[test]
     fn invite_round_trips_and_rejects_junk() {

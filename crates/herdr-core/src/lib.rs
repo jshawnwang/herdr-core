@@ -11,6 +11,7 @@ pub mod files;
 pub mod foreground;
 pub mod holder;
 pub mod holder_proto;
+pub mod hosted_log;
 pub mod input;
 mod kept;
 pub mod keys;
