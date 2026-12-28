@@ -74,6 +74,19 @@ logs the opaque blobs (16 KiB cap). The guest blob is released to the
 host only after the guest confirms with a one-time, source-bound
 confirm token; decline, expiry and revoke drop it unreleased and
 close the listeners. Sessions are in memory only.
+Hosted opaque logs (`hc log create <name> --lan`) reuse the same
+endpoint/TLS machinery for a persistent append/read log that grants
+no terminal access: the log endpoint allows exactly `log.append`
+and `log.read`, management is local host only, and a member token
+(at least 256 bits, shown once, hash-only at rest, revocable,
+no expiry by default, host-set ttl/revoke, optionally
+source-IP bound) reaches that one log only.
+Failed authentication is rate-limited and wrong, expired, revoked
+and cross-log tokens share one deny shape. Core never parses or
+logs payloads (16 KiB cap). Entries and token hashes persist in
+the private state directory across a core restart; the LAN invite
+(address + fingerprint, no secret) is per run and is redistributed
+from `hc log status` after a restart.
 
 ## Sessions
 
