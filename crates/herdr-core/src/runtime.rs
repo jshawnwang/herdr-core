@@ -137,6 +137,15 @@ pub struct State {
     /// Each LAN pairing session's TLS listener: address, certificate
     /// fingerprint and accept task. Closes with the session.
     pub pairing_lan: HashMap<String, (std::net::SocketAddr, [u8; 32], tokio::task::AbortHandle)>,
+    /// Hosted opaque logs. Unlike shares and pairing sessions these
+    /// persist: entries and member token hashes survive a restart,
+    /// and their endpoints listen again on start.
+    pub logs: crate::hosted_log::Logs,
+    /// Each hosted log's local endpoint: socket path + accept task.
+    pub log_endpoints: HashMap<String, (PathBuf, tokio::task::AbortHandle)>,
+    /// Each LAN hosted log's TLS listener: address, certificate
+    /// fingerprint and accept task. Closes with the log.
+    pub log_lan: HashMap<String, (std::net::SocketAddr, [u8; 32], tokio::task::AbortHandle)>,
 }
 
 pub struct Link {
@@ -256,6 +265,7 @@ impl Core {
         let mut machines: Vec<crate::machines::Machine> = read_state(&paths.state.join("machines.json"))?;
         machines.retain(|machine| !machine.is_network());
         let peers = read_state(&paths.state.join("peers.json"))?;
+        let logs = crate::hosted_log::Logs::load(&paths.state)?;
         let (jobs, jobs_rx) = tokio::sync::mpsc::unbounded_channel();
         let core = Arc::new(Core {
             info,
@@ -268,7 +278,7 @@ impl Core {
             restart: Default::default(),
             registry_writer: RegistryWriter::new(paths.state.join("terminals.json"))?,
             paths,
-            state: Mutex::new(State { reg, docs, machines, peers, ..Default::default() }),
+            state: Mutex::new(State { reg, docs, machines, peers, logs, ..Default::default() }),
             changed: Notify::new(),
             jobs,
             jobs_rx: Mutex::new(Some(jobs_rx)),

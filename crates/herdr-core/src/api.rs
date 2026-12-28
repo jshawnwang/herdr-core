@@ -30,6 +30,7 @@ pub const FEATURES: &[&str] = &[
     crate::share::POINTER_FEATURE,
     crate::share::PAIRING_FEATURE,
     crate::pairing::FEATURE,
+    crate::hosted_log::FEATURE,
     "reach_events",
 ];
 
@@ -83,6 +84,10 @@ pub struct Call<'a> {
     /// any, and its source IP (LAN peer; None = local socket).
     /// Exchange and confirm are bound to both.
     pub pairing_endpoint: Option<(String, Option<std::net::IpAddr>)>,
+    /// The hosted log endpoint this connection arrived on, if any,
+    /// and its source IP (LAN peer; None = local socket). Member
+    /// tokens are bound to both.
+    pub log_endpoint: Option<(String, Option<std::net::IpAddr>)>,
 }
 
 impl std::ops::Deref for Call<'_> {
@@ -271,6 +276,27 @@ methods! { Ctx<'_>;
     "pairing.confirm" => pairing_confirm, PairingConfirmParams => PairingConfirmResult,
         "On a pairing-session endpoint only: confirm after accepting the host blob. Releases the guest blob to the host and closes the session. The confirm token is one-time and source-bound.",
         errors ["invalid_params", "denied"];
+    "log.create" => log_create, LogCreateParams => LogCreateResult,
+        "Create a hosted opaque log: a host-owned, host-sequenced append/read log for scoped members, no terminal/pane/layout/core access. Local endpoint always; lan adds a TLS listener with an hc-log invite (no secret). Entries and member token hashes persist across a core restart. Local only.",
+        errors ["invalid_params", "name_taken", "denied", "unavailable"];
+    "log.member_issue" => log_member_issue, LogMemberIssueParams => LogMemberIssueResult,
+        "Issue a member token for one named member of one hosted log: at least 256 bits, shown once, hash-only at rest, revocable, no expiry by default (host may set ttl_seconds, at most 365 days), optionally bound to a source IP. The token appends and reads that one log only. Local only.",
+        errors ["invalid_params", "not_found", "denied", "unavailable"];
+    "log.member_revoke" => log_member_revoke, LogMemberRevokeParams => LogMemberRevokeResult,
+        "Revoke one hosted log member token by member id or prefix. The log and other members stay up. Local only.",
+        errors ["invalid_params", "not_found", "denied", "unavailable"];
+    "log.append" => log_append, LogAppendParams => LogAppendResult,
+        "Append one opaque payload (base64, 16 KiB cap, never parsed or logged) to a hosted log; core assigns the host sequence. On the log endpoint a member token authenticates; on the main endpoint the local host appends with no token.",
+        errors ["invalid_params", "not_found", "denied", "unavailable"];
+    "log.read" => log_read, LogReadParams => LogReadResult,
+        "Read hosted log entries after a cursor in host order, plus the next cursor; cursor 0 is the full log. On the log endpoint a member token authenticates; on the main endpoint the local host reads with no token.",
+        errors ["invalid_params", "not_found", "denied"];
+    "log.status" => log_status, LogStatusParams => LogStatusResult,
+        "One hosted log as the host sees it: endpoint, current LAN invite, entry count, members (never tokens or hashes). Local only.",
+        errors ["invalid_params", "not_found", "denied"];
+    "log.delete" => log_delete, LogDeleteParams => LogDeleteResult,
+        "Delete a hosted log, its members and its history; its listeners close. Local only.",
+        errors ["invalid_params", "not_found", "denied", "unavailable"];
     "rpc.discover" => rpc_discover, Empty => serde_json::Value,
         "The whole API as an OpenRPC document: every method with its params, result and errors in JSON Schema.",
         errors [];
@@ -319,6 +345,7 @@ async fn hello(core: Ctx<'_>, p: HelloParams) -> Result<HelloResult, RpcError> {
                 crate::share::POINTER_FEATURE,
                 crate::share::PAIRING_FEATURE,
                 crate::pairing::FEATURE,
+                crate::hosted_log::FEATURE,
             ]
             .iter()
             .map(|m| m.to_string())
@@ -1180,6 +1207,12 @@ fn require_pairing_host(core: Ctx<'_>) -> Result<(), RpcError> {
     require_local_host(core, "pairing sessions")
 }
 
+/// Hosted log management is the host's alone, like share management:
+/// local endpoint, never a member, peer or network line.
+fn require_log_host(core: Ctx<'_>) -> Result<(), RpcError> {
+    require_local_host(core, "hosted logs")
+}
+
 fn require_local_host(core: Ctx<'_>, what: &str) -> Result<(), RpcError> {
     if !matches!(core.principal, crate::access::Principal::Local) || from_afar(core) {
         return Err(RpcError::new("denied", format!("manage {what} from this core's console"), ""));
@@ -1732,6 +1765,228 @@ async fn pairing_confirm(core: Ctx<'_>, p: PairingConfirmParams) -> Result<Pairi
     // ended session denies both.
     crate::server::close_pairing(core.core, &session.id, "pairing confirmed");
     Ok(PairingConfirmResult { pairing: session.id, state: session.state.as_str().into() })
+}
+
+fn payload_unb64(text: &str) -> Result<Vec<u8>, RpcError> {
+    use base64::Engine;
+    if text.len() > crate::hosted_log::PAYLOAD_CAP.div_ceil(3) * 4 + 4 {
+        return Err(RpcError::invalid_params(format!(
+            "payload is over the {}-byte cap",
+            crate::hosted_log::PAYLOAD_CAP
+        )));
+    }
+    base64::engine::general_purpose::STANDARD
+        .decode(text)
+        .map_err(|_| RpcError::invalid_params("payload must be base64"))
+}
+
+fn log_member_info(member: &crate::hosted_log::Member) -> LogMemberInfo {
+    LogMemberInfo {
+        id: member.id.clone(),
+        label: member.label.clone(),
+        source_ip: member.source_ip.map(|ip| ip.to_string()),
+        created_ms: member.created_ms,
+        expires_ms: member.expires_ms,
+        revoked: member.revoked,
+    }
+}
+
+fn log_info(core: &Core, log: &crate::hosted_log::Log) -> LogInfo {
+    let (endpoint, lan) = {
+        let st = core.lock();
+        let endpoint = st.log_endpoints.get(&log.id).map(|(path, _)| path.display().to_string()).unwrap_or_default();
+        let lan = st.log_lan.get(&log.id).map(|(addr, fingerprint, _)| (*addr, *fingerprint));
+        (endpoint, lan)
+    };
+    LogInfo {
+        id: log.id.clone(),
+        name: log.name.clone(),
+        endpoint,
+        invite: lan.map(|(addr, fingerprint)| crate::share_lan::log_invite_string(addr, &log.id, &fingerprint)),
+        lan: lan.map(|(addr, fingerprint)| LogLanInfo {
+            addr: addr.to_string(),
+            fingerprint: crate::share_lan::fingerprint_hex(&fingerprint),
+        }),
+        created_ms: log.created_ms,
+        entries: log.entries.len() as u64,
+        next_seq: log.next_seq,
+        members: log.members.iter().map(log_member_info).collect(),
+    }
+}
+
+fn check_label(label: &str, what: &str) -> Result<(), RpcError> {
+    if label.is_empty() || label.len() > 64 || label.chars().any(char::is_control) {
+        return Err(RpcError::invalid_params(format!("{what} must be 1-64 printable characters")));
+    }
+    Ok(())
+}
+
+async fn log_create(core: Ctx<'_>, p: LogCreateParams) -> Result<LogCreateResult, RpcError> {
+    require_log_host(core)?;
+    check_label(&p.name, "name")?;
+    // LAN is opt-in per log and binds one chosen interface IP, never
+    // 0.0.0.0. Resolve it before creating anything, so a bad bind
+    // leaves no log behind.
+    let lan_bind = if p.lan == Some(true) {
+        let bind = match &p.bind {
+            Some(text) => text.parse::<std::net::IpAddr>().map_err(|_| {
+                RpcError::invalid_params(format!("bind must be an IP address, not {text:?}"))
+                    .with_hint("hc log create <name> --lan --bind 192.168.1.20")
+            })?,
+            None => crate::share_lan::pick_lan_ip().await.ok_or_else(|| {
+                RpcError::new(
+                    "unavailable",
+                    "no private LAN IPv4 address found to bind",
+                    "name one explicitly: hc log create <name> --lan --bind <ip>",
+                )
+            })?,
+        };
+        if bind.is_unspecified() {
+            return Err(RpcError::invalid_params(
+                "bind must name one interface IP, not 0.0.0.0/:: (a hosted log listener serves one network)",
+            ));
+        }
+        Some(bind)
+    } else {
+        if p.bind.is_some() {
+            return Err(RpcError::invalid_params("bind only applies with lan"));
+        }
+        None
+    };
+    let log = core.lock().logs.create(&p.name, lan_bind, now_ms())?;
+    // The endpoint is the log: if it cannot listen, there is none.
+    if let Err(e) = crate::server::spawn_log_endpoint(core.core.clone(), &log.id) {
+        core.lock().logs.remove(&log.id);
+        return Err(RpcError::new("unavailable", format!("hosted log endpoint could not listen: {e}"), ""));
+    }
+    if let Some(bind) = lan_bind
+        && let Err(e) = crate::server::spawn_log_lan(core.core.clone(), &log.id, bind)
+    {
+        crate::server::close_log(core.core, &log.id, "hosted log LAN listener could not start");
+        core.lock().logs.remove(&log.id);
+        return Err(RpcError::new(
+            "unavailable",
+            format!("hosted log LAN listener could not listen on {bind}: {e}"),
+            "",
+        ));
+    }
+    let info = log_info(core, &log);
+    Ok(LogCreateResult { endpoint: info.endpoint.clone(), invite: info.invite.clone(), log: info })
+}
+
+async fn log_member_issue(core: Ctx<'_>, p: LogMemberIssueParams) -> Result<LogMemberIssueResult, RpcError> {
+    require_log_host(core)?;
+    let label = p.label.as_deref().unwrap_or("member");
+    check_label(label, "label")?;
+    let source_ip = match &p.source_ip {
+        Some(text) => Some(
+            text.parse::<std::net::IpAddr>()
+                .map_err(|_| RpcError::invalid_params(format!("source_ip must be an IP address, not {text:?}")))?,
+        ),
+        None => None,
+    };
+    if source_ip.is_some_and(|ip| ip.is_unspecified()) {
+        return Err(RpcError::invalid_params("source_ip must name the member's IP, not 0.0.0.0/::"));
+    }
+    let (log, member, token) = core.lock().logs.member_issue(&p.log, label, source_ip, p.ttl_seconds, now_ms())?;
+    let info = log_info(core, &log);
+    Ok(LogMemberIssueResult {
+        log: log.id,
+        member: log_member_info(&member),
+        token,
+        invite: info.invite,
+        endpoint: info.endpoint,
+    })
+}
+
+async fn log_member_revoke(core: Ctx<'_>, p: LogMemberRevokeParams) -> Result<LogMemberRevokeResult, RpcError> {
+    require_log_host(core)?;
+    let (log, member) = core.lock().logs.member_revoke(&p.log, &p.member)?;
+    Ok(LogMemberRevokeResult { log: log.id, revoked: log_member_info(&member) })
+}
+
+/// Where a log append/read came from: the log endpoint with a member
+/// token, or the main endpoint as the local host with no token.
+/// Anything else — a token on the main endpoint, no token on the log
+/// endpoint, a guest/peer principal — is denied, and params cannot
+/// widen it.
+enum LogCaller {
+    Host,
+    Member { endpoint_id: String, source_ip: Option<std::net::IpAddr>, token: String },
+}
+
+fn log_caller(core: Ctx<'_>, token: Option<String>) -> Result<LogCaller, RpcError> {
+    match (&core.principal, &core.log_endpoint, token) {
+        (crate::access::Principal::HostedLog { .. }, Some((endpoint_id, source_ip)), Some(token)) => {
+            Ok(LogCaller::Member { endpoint_id: endpoint_id.clone(), source_ip: *source_ip, token })
+        }
+        (crate::access::Principal::HostedLog { .. }, _, None) => Err(RpcError::new(
+            "denied",
+            "this hosted log endpoint needs a member token",
+            "append/read with the token the host issued you",
+        )),
+        (crate::access::Principal::Local, None, None) if !from_afar(core) => Ok(LogCaller::Host),
+        (crate::access::Principal::Local, None, Some(_)) => Err(RpcError::new(
+            "denied",
+            "member tokens append and read on the hosted log endpoint, not the main endpoint",
+            "connect to the log endpoint or invite the host gave you",
+        )),
+        _ => Err(RpcError::new("denied", "hosted log append/read is for its members and its host", "")),
+    }
+}
+
+async fn log_append(core: Ctx<'_>, p: LogAppendParams) -> Result<LogAppendResult, RpcError> {
+    let payload = payload_unb64(&p.payload)?;
+    let (log_id, entry) = match log_caller(core, p.token)? {
+        LogCaller::Host => core.lock().logs.append_host(&p.log, &payload, now_ms())?,
+        LogCaller::Member { endpoint_id, source_ip, token } => {
+            let entry = core.lock().logs.append_member(&endpoint_id, &p.log, &token, &payload, source_ip, now_ms())?;
+            (endpoint_id, entry)
+        }
+    };
+    Ok(LogAppendResult { log: log_id, seq: entry.seq, member_id: entry.member_id, label: entry.label })
+}
+
+async fn log_read(core: Ctx<'_>, p: LogReadParams) -> Result<LogReadResult, RpcError> {
+    let cursor = p.cursor.unwrap_or(0);
+    let (log_id, entries, next_cursor) = match log_caller(core, p.token)? {
+        LogCaller::Host => {
+            let (log, entries, next) = core.lock().logs.read_host(&p.log, cursor, p.limit)?;
+            (log.id, entries, next)
+        }
+        LogCaller::Member { endpoint_id, source_ip, token } => {
+            let (entries, next) =
+                core.lock().logs.read_member(&endpoint_id, &p.log, &token, cursor, p.limit, source_ip, now_ms())?;
+            (endpoint_id, entries, next)
+        }
+    };
+    Ok(LogReadResult {
+        log: log_id,
+        entries: entries
+            .into_iter()
+            .map(|e| LogEntryInfo {
+                seq: e.seq,
+                member_id: e.member_id,
+                label: e.label,
+                at_ms: e.at_ms,
+                payload: e.payload,
+            })
+            .collect(),
+        next_cursor,
+    })
+}
+
+async fn log_status(core: Ctx<'_>, p: LogStatusParams) -> Result<LogStatusResult, RpcError> {
+    require_log_host(core)?;
+    let log = core.lock().logs.status(&p.log)?;
+    Ok(LogStatusResult { log: log_info(core, &log) })
+}
+
+async fn log_delete(core: Ctx<'_>, p: LogDeleteParams) -> Result<LogDeleteResult, RpcError> {
+    require_log_host(core)?;
+    let log = core.lock().logs.delete(&p.log)?;
+    crate::server::close_log(core.core, &log.id, "hosted log deleted by host");
+    Ok(LogDeleteResult { deleted: log_info(core, &log) })
 }
 
 async fn rpc_discover(_: Ctx<'_>, _: Empty) -> Result<serde_json::Value, RpcError> {

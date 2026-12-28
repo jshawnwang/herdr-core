@@ -87,7 +87,9 @@ pub fn serve() -> io::Result<()> {
             for entry in entries.flatten() {
                 let name = entry.file_name();
                 let name = name.to_string_lossy();
-                if (name.starts_with(&format!("{stem}.share-")) || name.starts_with(&format!("{stem}.pair-")))
+                if (name.starts_with(&format!("{stem}.share-"))
+                    || name.starts_with(&format!("{stem}.pair-"))
+                    || name.starts_with(&format!("{stem}.log-")))
                     && name.ends_with(".sock")
                 {
                     platform::remove_endpoint(&entry.path());
@@ -118,6 +120,7 @@ pub fn serve() -> io::Result<()> {
         if let Some(jobs) = core.jobs_rx.lock().unwrap_or_else(|p| p.into_inner()).take() {
             tokio::spawn(core.clone().run_jobs(jobs));
         }
+        start_hosted_logs(&core);
         crate::remote::start_all(&core);
         crate::tailscale::start(&core);
         if let Err(err) = crate::network::reload(&core) {
@@ -166,6 +169,14 @@ pub fn serve() -> io::Result<()> {
             platform::remove_endpoint(&path);
         }
         for (_, (_, _, task)) in core.lock().pairing_lan.drain() {
+            task.abort();
+        }
+        let log_paths: Vec<_> = core.lock().log_endpoints.drain().map(|(_, (path, task))| (path, task)).collect();
+        for (path, task) in log_paths {
+            task.abort();
+            platform::remove_endpoint(&path);
+        }
+        for (_, (_, _, task)) in core.lock().log_lan.drain() {
             task.abort();
         }
         finish(&core).await
@@ -252,6 +263,13 @@ pub enum Endpoint {
     /// source: LAN peer IP, or `None` for the local socket. Exchange
     /// and confirm bind to both; nothing else is available here.
     Pairing {
+        id: String,
+        peer: Option<std::net::IpAddr>,
+    },
+    /// A hosted opaque log's endpoint plus the connection source:
+    /// LAN peer IP, or `None` for the local socket. Member tokens
+    /// bind to both; nothing but append/read is available here.
+    HostedLog {
         id: String,
         peer: Option<std::net::IpAddr>,
     },
@@ -497,6 +515,154 @@ pub fn close_pairing(core: &Arc<Core>, pairing_id: &str, reason: &str) {
         task.abort();
     }
     eprintln!("core: pairing {pairing_id} endpoint closed: {reason}");
+}
+
+/// A hosted log's local socket, beside the core socket like a share
+/// endpoint's.
+pub fn log_endpoint_path(core: &Core, log_id: &str) -> std::path::PathBuf {
+    let socket = &core.paths.socket;
+    let stem = socket.file_stem().and_then(|s| s.to_str()).unwrap_or("core");
+    socket.with_file_name(format!("{stem}.log-{log_id}.sock"))
+}
+
+/// Starts a hosted log's local endpoint listener. The endpoint is
+/// the log: if it cannot listen at create, there is no log.
+pub fn spawn_log_endpoint(core: Arc<Core>, log_id: &str) -> io::Result<()> {
+    let path = log_endpoint_path(&core, log_id);
+    if path.as_os_str().len() > platform::MAX_SOCKET_PATH {
+        return Err(io::Error::other(format!("hosted log endpoint path too long: {}", path.display())));
+    }
+    let bound = AsyncListener::bind(&path)?;
+    let mut listener = AsyncListener::serve(bound)?;
+    let id = log_id.to_string();
+    let accept_core = core.clone();
+    let task = tokio::spawn(async move {
+        loop {
+            match listener.accept().await {
+                Ok((read, write)) => {
+                    tokio::spawn(connection(
+                        accept_core.clone(),
+                        read,
+                        write,
+                        Endpoint::HostedLog { id: id.clone(), peer: None },
+                    ));
+                }
+                Err(err) => {
+                    eprintln!("core: hosted log {id} accept failed: {err}");
+                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                }
+            }
+        }
+    });
+    core.lock().log_endpoints.insert(log_id.to_string(), (path, task.abort_handle()));
+    Ok(())
+}
+
+/// Starts a hosted log's LAN TLS listener: one listener, one
+/// self-signed certificate and one invite per log per run, bound to
+/// the chosen interface IP on an ephemeral port. Connections land
+/// on the same `Endpoint::HostedLog` dispatch as the local socket,
+/// so member tokens are only ever sent inside fingerprint-verified
+/// TLS. Returns the bound address and certificate fingerprint.
+pub fn spawn_log_lan(
+    core: Arc<Core>,
+    log_id: &str,
+    bind: std::net::IpAddr,
+) -> io::Result<(std::net::SocketAddr, [u8; 32])> {
+    let (config, fingerprint) = crate::share_lan::server_config(bind)?;
+    let bound = std::net::TcpListener::bind((bind, 0))?;
+    bound.set_nonblocking(true)?;
+    let addr = bound.local_addr()?;
+    let acceptor = tokio_rustls::TlsAcceptor::from(config);
+    let id = log_id.to_string();
+    let accept_core = core.clone();
+    let task = tokio::spawn(async move {
+        let listener = match tokio::net::TcpListener::from_std(bound) {
+            Ok(listener) => listener,
+            Err(err) => {
+                eprintln!("core: hosted log {id} LAN listener failed: {err}");
+                return;
+            }
+        };
+        loop {
+            match listener.accept().await {
+                Ok((stream, peer)) => {
+                    let acceptor = acceptor.clone();
+                    let conn_core = accept_core.clone();
+                    let conn_id = id.clone();
+                    tokio::spawn(async move {
+                        match tokio::time::timeout(std::time::Duration::from_secs(10), acceptor.accept(stream)).await {
+                            Ok(Ok(tls)) => {
+                                eprintln!("core: hosted log {conn_id} LAN connection from {peer}");
+                                let (read, write) = platform::tls_split(tls);
+                                let _ = connection(
+                                    conn_core,
+                                    read,
+                                    write,
+                                    Endpoint::HostedLog { id: conn_id, peer: Some(peer.ip()) },
+                                )
+                                .await;
+                            }
+                            Ok(Err(err)) => {
+                                eprintln!("core: hosted log {conn_id} LAN TLS handshake from {peer} failed: {err}");
+                            }
+                            Err(_) => {
+                                eprintln!("core: hosted log {conn_id} LAN TLS handshake from {peer} timed out");
+                            }
+                        }
+                    });
+                }
+                Err(err) => {
+                    eprintln!("core: hosted log {id} LAN accept failed: {err}");
+                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                }
+            }
+        }
+    });
+    core.lock().log_lan.insert(log_id.to_string(), (addr, fingerprint, task.abort_handle()));
+    eprintln!("core: hosted log {log_id} LAN TLS listening on {addr}");
+    Ok((addr, fingerprint))
+}
+
+/// Closes a hosted log's listeners (host delete). Existing
+/// connections keep only the append/read allowlist, and the deleted
+/// log denies both.
+pub fn close_log(core: &Arc<Core>, log_id: &str, reason: &str) {
+    let (endpoint, lan) = {
+        let mut st = core.lock();
+        (st.log_endpoints.remove(log_id), st.log_lan.remove(log_id))
+    };
+    if endpoint.is_none() && lan.is_none() {
+        return;
+    }
+    if let Some((path, task)) = endpoint {
+        task.abort();
+        platform::remove_endpoint(&path);
+    }
+    if let Some((_, _, task)) = lan {
+        task.abort();
+    }
+    eprintln!("core: hosted log {log_id} endpoint closed: {reason}");
+}
+
+/// Persisted logs listen again on core start: local endpoint
+/// always, LAN on the bind chosen at create. A listener that cannot
+/// start is reported and left down — the log, its history and its
+/// tokens remain, and `log.status` shows no invite until it is up.
+fn start_hosted_logs(core: &Arc<Core>) {
+    let logs: Vec<(String, Option<std::net::IpAddr>)> =
+        core.lock().logs.all().iter().map(|l| (l.id.clone(), l.bind)).collect();
+    for (id, bind) in logs {
+        if let Err(e) = spawn_log_endpoint(core.clone(), &id) {
+            eprintln!("core: hosted log {id} endpoint could not listen: {e}");
+            continue;
+        }
+        if let Some(bind) = bind
+            && let Err(e) = spawn_log_lan(core.clone(), &id, bind)
+        {
+            eprintln!("core: hosted log {id} LAN listener could not listen on {bind}: {e}");
+        }
+    }
 }
 
 /// Closes a share's endpoint and cuts its guests, with the honest reason
@@ -1280,6 +1446,19 @@ async fn handle(
                     "a pairing session only exchanges blobs; it grants no terminal access",
                 ))
             }
+            Endpoint::HostedLog { id: log_id, .. } => {
+                // Exactly two methods; the member token is presented
+                // per call and checked against this one log in the
+                // handler. Management and terminal methods never land.
+                if matches!(method.as_str(), "log.append" | "log.read") {
+                    return Ok(crate::access::Principal::HostedLog { log_id: log_id.clone() });
+                }
+                Err(RpcError::new(
+                    "denied",
+                    format!("{method} is not available on a hosted log endpoint"),
+                    "a hosted log only appends and reads; it grants no terminal access",
+                ))
+            }
         }
     })();
     let principal = match auth {
@@ -1289,7 +1468,9 @@ async fn handle(
     let guest = principal.is_guest()
         || matches!(
             principal,
-            crate::access::Principal::Pairing { .. } | crate::access::Principal::PairingSession { .. }
+            crate::access::Principal::Pairing { .. }
+                | crate::access::Principal::PairingSession { .. }
+                | crate::access::Principal::HostedLog { .. }
         );
 
     let share_endpoint = match endpoint {
@@ -1300,8 +1481,22 @@ async fn handle(
         Endpoint::Pairing { id, peer } => Some((id.clone(), *peer)),
         _ => None,
     };
-    let call =
-        api::Call { core, conn, peer, tailscale, plain, can_wait: true, principal, share_endpoint, pairing_endpoint };
+    let log_endpoint = match endpoint {
+        Endpoint::HostedLog { id, peer } => Some((id.clone(), *peer)),
+        _ => None,
+    };
+    let call = api::Call {
+        core,
+        conn,
+        peer,
+        tailscale,
+        plain,
+        can_wait: true,
+        principal,
+        share_endpoint,
+        pairing_endpoint,
+        log_endpoint,
+    };
     let params = if guest { params } else { crate::remote::from_peer(core, conn, params) };
     let network = conn.is_some_and(|conn| conn.network);
     let admin_invite =

@@ -568,6 +568,12 @@ pub(crate) fn open_secret_temp(path: &Path) -> io::Result<File> {
     Ok(unsafe { File::from_raw_handle(handle as RawHandle) })
 }
 
+/// Append to a secret file (hosted log history) in the user state
+/// directory, whose inherited permissions are the protection here.
+pub(crate) fn open_secret_append(path: &Path) -> io::Result<File> {
+    std::fs::OpenOptions::new().append(true).create(true).open(path)
+}
+
 pub fn private_dir(path: &Path) -> io::Result<()> {
     if path.as_os_str().to_string_lossy().starts_with(r"\\.\pipe") {
         return Ok(());

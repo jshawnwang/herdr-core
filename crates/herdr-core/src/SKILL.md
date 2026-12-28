@@ -175,6 +175,38 @@ mean the host receives nothing and the listeners close. The pairing
 endpoint allows exactly `pairing.exchange` and `pairing.confirm` —
 terminal list/attach/read, share methods and token hello are denied.
 
+Hosted opaque logs are a host-owned, host-sequenced append/read log
+for scoped members, with no terminal access at all — a log is not a
+share and not a pairing session. Core never parses or logs payloads
+(base64 in the API, raw bytes in `--payload-file`, 16 KiB cap).
+
+```sh
+hc log create room --lan --json          # + LAN TLS invite (no secret)
+hc log member room --label alice --json  # member token once, that log only
+hc log append --invite 'hc-log://192.168.1.20:51234/<id>?fp=<fp>' --token <token> --payload-file msg.bin --json
+hc log read --invite 'hc-log://192.168.1.20:51234/<id>?fp=<fp>' --token <token> --cursor 0 --json
+hc log append room --payload-file msg.bin --json   # host, no token
+hc log read room --cursor 0 --json                 # host, full history
+hc log status room --json   # members + current invite, never tokens
+hc log member-revoke room <member>
+hc log delete room
+```
+
+Member tokens are at least 256 bits, shown once, hash-only at rest,
+revocable, with no expiry by default (the host may set `--ttl`
+at issue, at most 365 days), optionally bound to a source IP
+(`--source-ip`); failed
+authentication is rate-limited, and wrong/expired/revoked/cross-log
+tokens get one deny shape with nothing leaked. The log endpoint
+allows exactly `log.append` and `log.read` — management, terminal,
+pane, layout and core methods are denied, and management is local
+host only. Unlike shares and pairing sessions, entries and token
+hashes persist across a core restart and the endpoints listen again;
+the LAN invite's address and fingerprint are per run, so after a
+restart the host reads the current invite from `hc log status` and
+redistributes it. Cursor 0 reads the full history; resume from
+`next_cursor`. There is no push in v1: members poll by cursor.
+
 Many shares can run at once (different panes to different people, or the
 same pane to several guests); each is isolated with its own token, mode
 and expiry. The guest joins the share endpoint with the token and can

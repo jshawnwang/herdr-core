@@ -196,6 +196,14 @@ pub enum Principal {
     PairingSession {
         pairing_id: String,
     },
+    /// A connection on a hosted opaque log's endpoint, not yet
+    /// authenticated: the member token is presented per call and
+    /// checked against that one log. It may call exactly
+    /// `log.append` and `log.read`; management, terminal, pane,
+    /// layout and core methods are all denied.
+    HostedLog {
+        log_id: String,
+    },
 }
 
 impl Principal {
@@ -264,6 +272,37 @@ impl ShareToken {
         let bytes: Vec<u8> =
             (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap()).collect();
         ShareToken(format!("hcs_{}", base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    pub fn hash(&self) -> [u8; 32] {
+        hash_secret(&self.0)
+    }
+}
+
+/// A hosted-log member token: 256-bit, base64url, prefixed so a
+/// leaked string is recognisable. Shown once at issue; core stores
+/// only its hash. Bound by the log store to one member of one log —
+/// it is not a `ShareToken` and cannot join a share, and a share
+/// token cannot append to or read a log.
+pub struct LogToken(String);
+
+impl std::fmt::Debug for LogToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("LogToken(<redacted>)")
+    }
+}
+
+impl LogToken {
+    pub fn generate() -> LogToken {
+        use base64::Engine;
+        let hex = format!("{}{}", crate::platform::random_hex(), crate::platform::random_hex());
+        let bytes: Vec<u8> =
+            (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap()).collect();
+        LogToken(format!("hcl_{}", base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)))
     }
 
     pub fn as_str(&self) -> &str {
@@ -353,6 +392,7 @@ pub fn authorize(principal: &Principal, method: &str, _params: &Value, routed: b
                 || method.starts_with("network.")
                 || method.starts_with("share.")
                 || method.starts_with("pairing.")
+                || method.starts_with("log.")
                 || (method.starts_with("machine.") && method != "machine.exec" && method != "machine.list");
             if denied {
                 return Err(format!("{method} is unavailable over a tailscale line"));
@@ -382,6 +422,13 @@ pub fn authorize(principal: &Principal, method: &str, _params: &Value, routed: b
                 Ok(())
             } else {
                 Err(format!("{method} is not available on a pairing endpoint; it only exchanges blobs"))
+            }
+        }
+        Principal::HostedLog { .. } => {
+            if !routed && matches!(method, "log.append" | "log.read") {
+                Ok(())
+            } else {
+                Err(format!("{method} is not available on a hosted log endpoint; it only appends and reads"))
             }
         }
     }
@@ -484,6 +531,35 @@ mod tests {
             assert!(authorize(&session, no, &json!({}), false).is_err(), "{no}");
         }
         assert!(authorize(&peer, "pairing.create", &json!({}), false).is_err(), "pairing management is local only");
+        // A hosted log endpoint: append + read only, never routed,
+        // and no other principal crosses into it.
+        let log = Principal::HostedLog { log_id: "l1".into() };
+        for ok in ["log.append", "log.read"] {
+            assert!(authorize(&log, ok, &json!({}), false).is_ok(), "{ok}");
+            assert!(authorize(&log, ok, &json!({}), true).is_err(), "{ok} never routed");
+            assert!(authorize(&guest, ok, &json!({}), false).is_err(), "guest cannot {ok}");
+            assert!(authorize(&session, ok, &json!({}), false).is_err(), "pairing cannot {ok}");
+            assert!(authorize(&peer, ok, &json!({}), false).is_err(), "tailscale cannot {ok}");
+        }
+        for no in [
+            "hello",
+            "terminal.list",
+            "terminal.attach",
+            "terminal.send",
+            "events.subscribe",
+            "share.create",
+            "pairing.create",
+            "log.create",
+            "log.status",
+            "log.delete",
+            "log.member_issue",
+            "log.member_revoke",
+            "machine.exec",
+            "server.stop",
+        ] {
+            assert!(authorize(&log, no, &json!({}), false).is_err(), "{no}");
+        }
+        assert!(authorize(&peer, "log.create", &json!({}), false).is_err(), "log management is local only");
         assert!(PairingCode::parse("0123").is_some());
         assert!(PairingCode::parse("hcs_token").is_none(), "a token is not a code");
         assert!(PairingCode::parse("123").is_none() && PairingCode::parse("12345").is_none());

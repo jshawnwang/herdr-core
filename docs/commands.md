@@ -67,6 +67,21 @@ Sharing
                               token (local: --endpoint <path> --pairing <id>)
   pairing confirm <invite> <confirm_token>
                               guest accepts: releases blob, closes session
+  log create <name> [--lan]   hosted opaque log: host-sequenced
+                              append/read for scoped members, no
+                              terminal access; entries + member
+                              tokens survive a core restart
+  log member <log> --label L  issue a member token once (that log
+                              only; --source-ip binds it, --ttl)
+  log member-revoke <log> <member>
+                              revoke one member token
+  log append <log> --payload-file F
+                              host append (member: --invite <invite>
+                              --token <token>, or --endpoint <path>
+                              --log-id <id> --token <token>)
+  log read <log> [--cursor N] read after cursor, 0 = full history
+                              (member forms as append)
+  log status|delete <log>     members + current invite / delete log
 
 No terminal
   exec [--on m] <cmd>         run it, print exactly what it wrote, exit with its code
@@ -331,6 +346,150 @@ Usage: hc label [OPTIONS] <TERMINAL> <K=V>...
 Arguments:
   <TERMINAL>  The terminal: `t7`, a name, or `machine/t7`
   <K=V>...    Labels to set, key=value; `key=` removes one
+
+Options:
+      --json  JSON output even in a terminal
+  -h, --help  Print help
+```
+
+## hc log
+
+```text
+Hosted opaque log: host-sequenced append/read for scoped members, no terminal access. Entries and member tokens survive a core restart
+
+Usage: hc log [OPTIONS] <COMMAND>
+
+Commands:
+  create         Create a hosted log. With --lan members join over LAN TLS via the printed invite; without it the log is local-endpoint only. Entries and member tokens survive a core restart
+  member         Issue a member token for one named member of a log: prints the token once. The token appends and reads that log only
+  member-revoke  Revoke one member token. The log and other members stay up
+  append         Append one opaque payload file. Host form names the log; member form uses --invite/--token (LAN) or --endpoint/--log/--token (local)
+  read           Read entries after a cursor (0 = full history). Host form names the log; member form uses --invite/--token (LAN) or --endpoint/--log/--token (local)
+  status         Show a hosted log: endpoint, current LAN invite, entry count, members. Never tokens
+  delete         Delete a hosted log, its members and its history
+  help           Print this message or the help of the given subcommand(s)
+
+Options:
+      --json  JSON output even in a terminal
+  -h, --help  Print help
+```
+
+## hc log append
+
+```text
+Append one opaque payload file. Host form names the log; member form uses --invite/--token (LAN) or --endpoint/--log/--token (local)
+
+Usage: hc log append [OPTIONS] --payload-file <PAYLOAD_FILE> [LOG]
+
+Arguments:
+  [LOG]  Host form: the log id, prefix, or exact name
+
+Options:
+      --json                         JSON output even in a terminal
+      --payload-file <PAYLOAD_FILE>  Your opaque payload file (at most 16 KiB; core never parses it)
+      --invite <INVITE>              Member LAN invite (hc-log://…, no secret)
+      --token <TOKEN>                Member token (a secret), with --invite or --endpoint
+      --endpoint <ENDPOINT>          Local log endpoint socket (instead of a LAN invite)
+      --log-id <LOG_ID>              Log id (with --endpoint)
+  -h, --help                         Print help
+```
+
+## hc log create
+
+```text
+Create a hosted log. With --lan members join over LAN TLS via the printed invite; without it the log is local-endpoint only. Entries and member tokens survive a core restart
+
+Usage: hc log create [OPTIONS] <NAME>
+
+Arguments:
+  <NAME>  Log name, unique on this core
+
+Options:
+      --json         JSON output even in a terminal
+      --lan          Also listen for members over LAN TLS
+      --bind <BIND>  Interface IP for the LAN TLS listener (only with --lan; default: a private LAN IPv4 address of this host; never 0.0.0.0)
+  -h, --help         Print help
+```
+
+## hc log delete
+
+```text
+Delete a hosted log, its members and its history
+
+Usage: hc log delete [OPTIONS] <LOG>
+
+Arguments:
+  <LOG>  The log id, prefix, or exact name
+
+Options:
+      --json  JSON output even in a terminal
+  -h, --help  Print help
+```
+
+## hc log member
+
+```text
+Issue a member token for one named member of a log: prints the token once. The token appends and reads that log only
+
+Usage: hc log member [OPTIONS] <LOG>
+
+Arguments:
+  <LOG>  The log id, prefix, or exact name
+
+Options:
+      --json                   JSON output even in a terminal
+      --label <LABEL>          Member label, named in entries and audit [default: member]
+      --source-ip <SOURCE_IP>  Bind the token to this source IP
+      --ttl <TTL>              Token lifetime in seconds (default: no expiry; host may set one)
+  -h, --help                   Print help
+```
+
+## hc log member-revoke
+
+```text
+Revoke one member token. The log and other members stay up
+
+Usage: hc log member-revoke [OPTIONS] <LOG> <MEMBER>
+
+Arguments:
+  <LOG>     The log id, prefix, or exact name
+  <MEMBER>  The member id, or an unambiguous prefix
+
+Options:
+      --json  JSON output even in a terminal
+  -h, --help  Print help
+```
+
+## hc log read
+
+```text
+Read entries after a cursor (0 = full history). Host form names the log; member form uses --invite/--token (LAN) or --endpoint/--log/--token (local)
+
+Usage: hc log read [OPTIONS] [LOG]
+
+Arguments:
+  [LOG]  Host form: the log id, prefix, or exact name
+
+Options:
+      --cursor <CURSOR>      Return entries after this sequence (0 = full history) [default: 0]
+      --json                 JSON output even in a terminal
+      --limit <LIMIT>        At most this many entries (default 100, capped at 500)
+      --invite <INVITE>      Member LAN invite (hc-log://…, no secret)
+      --token <TOKEN>        Member token (a secret), with --invite or --endpoint
+      --endpoint <ENDPOINT>  Local log endpoint socket (instead of a LAN invite)
+      --log-id <LOG_ID>      Log id (with --endpoint)
+  -h, --help                 Print help
+```
+
+## hc log status
+
+```text
+Show a hosted log: endpoint, current LAN invite, entry count, members. Never tokens
+
+Usage: hc log status [OPTIONS] <LOG>
+
+Arguments:
+  <LOG>  The log id, prefix, or exact name
 
 Options:
       --json  JSON output even in a terminal
