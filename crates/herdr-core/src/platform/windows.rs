@@ -574,6 +574,13 @@ pub(crate) fn open_secret_append(path: &Path) -> io::Result<File> {
     std::fs::OpenOptions::new().append(true).create(true).open(path)
 }
 
+/// Windows has no file modes to check here; the user profile's
+/// inherited ACL is the protection, as for `private_file`.
+pub fn file_is_private(path: &Path) -> io::Result<bool> {
+    std::fs::metadata(path)?;
+    Ok(true)
+}
+
 pub fn private_dir(path: &Path) -> io::Result<()> {
     if path.as_os_str().to_string_lossy().starts_with(r"\\.\pipe") {
         return Ok(());

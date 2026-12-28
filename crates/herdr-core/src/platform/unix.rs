@@ -154,6 +154,12 @@ pub(crate) fn open_secret_append(path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
+/// Whether only this user can read the file (no group/other bits).
+pub fn file_is_private(path: &Path) -> io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    Ok(std::fs::metadata(path)?.mode() & 0o077 == 0)
+}
+
 /// A directory only this user can enter (creates with 0700 without altering an existing dir's mode).
 pub fn private_dir(path: &Path) -> io::Result<()> {
     use std::os::unix::fs::DirBuilderExt;
