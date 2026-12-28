@@ -16,7 +16,9 @@ pub(super) enum LogCmd {
     /// Entries and member tokens survive a core restart.
     Create(LogCreateArgs),
     /// Issue a member token for one named member of a log: prints
-    /// the token once. The token appends and reads that log only.
+    /// the token once, or writes it to a new 0600 file with
+    /// --token-out (never printed). The token appends and reads
+    /// that log only.
     Member(LogMemberArgs),
     /// Revoke one member token. The log and other members stay up.
     MemberRevoke {
@@ -26,12 +28,12 @@ pub(super) enum LogCmd {
         member: String,
     },
     /// Append one opaque payload file. Host form names the log;
-    /// member form uses --invite/--token (LAN) or
-    /// --endpoint/--log/--token (local).
+    /// member form uses --invite with --token-file (LAN) or
+    /// --endpoint/--log-id with --token-file (local).
     Append(LogAppendArgs),
     /// Read entries after a cursor (0 = full history). Host form
-    /// names the log; member form uses --invite/--token (LAN) or
-    /// --endpoint/--log/--token (local).
+    /// names the log; member form uses --invite with --token-file
+    /// (LAN) or --endpoint/--log-id with --token-file (local).
     Read(LogReadArgs),
     /// Show a hosted log: endpoint, current LAN invite, entry
     /// count, members. Never tokens.
@@ -73,6 +75,10 @@ pub(super) struct LogMemberArgs {
     /// Token lifetime in seconds (default: no expiry; host may set one).
     #[arg(long)]
     pub ttl: Option<u64>,
+    /// Write the new member token to this new 0600 file instead of
+    /// printing it, so it stays out of scrollback and argv.
+    #[arg(long)]
+    pub token_out: Option<String>,
 }
 
 #[derive(Args)]
@@ -85,9 +91,14 @@ pub(super) struct LogAppendArgs {
     /// Member LAN invite (hc-log://…, no secret).
     #[arg(long)]
     pub invite: Option<String>,
-    /// Member token (a secret), with --invite or --endpoint.
+    /// Member token (a secret; visible in the process list, so
+    /// prefer --token-file), with --invite or --endpoint.
     #[arg(long)]
     pub token: Option<String>,
+    /// File holding the member token (0600; keeps the secret out
+    /// of the process list), with --invite or --endpoint.
+    #[arg(long, conflicts_with = "token")]
+    pub token_file: Option<String>,
     /// Local log endpoint socket (instead of a LAN invite).
     #[arg(long)]
     pub endpoint: Option<String>,
@@ -109,9 +120,14 @@ pub(super) struct LogReadArgs {
     /// Member LAN invite (hc-log://…, no secret).
     #[arg(long)]
     pub invite: Option<String>,
-    /// Member token (a secret), with --invite or --endpoint.
+    /// Member token (a secret; visible in the process list, so
+    /// prefer --token-file), with --invite or --endpoint.
     #[arg(long)]
     pub token: Option<String>,
+    /// File holding the member token (0600; keeps the secret out
+    /// of the process list), with --invite or --endpoint.
+    #[arg(long, conflicts_with = "token")]
+    pub token_file: Option<String>,
     /// Local log endpoint socket (instead of a LAN invite).
     #[arg(long)]
     pub endpoint: Option<String>,
@@ -132,6 +148,57 @@ fn read_payload(path: &str) -> Result<String, RpcError> {
         ));
     }
     Ok(base64::engine::general_purpose::STANDARD.encode(bytes))
+}
+
+/// Longest token file accepted. A member token is under 64 bytes;
+/// anything far larger is the wrong file, not a token.
+const TOKEN_FILE_CAP: usize = 1024;
+
+/// Read a member token from its 0600 file: trailing newline
+/// trimmed, empty or oversize contents rejected, and (where the
+/// platform has file modes) a file other users can read refused
+/// rather than silently trusted.
+fn read_token_file(path: &str) -> Result<String, RpcError> {
+    let usage = |msg: String| RpcError::new("usage", msg, "hc log member <log> --label <name> --token-out <file>");
+    match crate::platform::file_is_private(std::path::Path::new(path)) {
+        Ok(true) => {}
+        Ok(false) => {
+            return Err(usage(format!("token file {path} is readable by other users; chmod 600 {path} first")));
+        }
+        Err(e) => return Err(usage(format!("cannot read token file {path}: {e}"))),
+    }
+    let bytes = std::fs::read(path).map_err(|e| usage(format!("cannot read token file {path}: {e}")))?;
+    if bytes.len() > TOKEN_FILE_CAP {
+        return Err(usage(format!(
+            "token file {path} is {} bytes; a member token file is at most {TOKEN_FILE_CAP}",
+            bytes.len()
+        )));
+    }
+    let text = String::from_utf8(bytes).map_err(|_| usage(format!("token file {path} is not text")))?;
+    let token = text.trim_end_matches(['\r', '\n']);
+    if token.is_empty() {
+        return Err(usage(format!("token file {path} is empty")));
+    }
+    if token.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(usage(format!("token file {path} does not hold one token")));
+    }
+    Ok(token.to_string())
+}
+
+/// The member token from --token or --token-file, never both
+/// (clap already refuses the pair; this keeps the rule if the
+/// args ever arrive another way).
+fn resolve_token(token: Option<String>, token_file: Option<String>) -> Result<Option<String>, RpcError> {
+    match (token, token_file) {
+        (Some(_), Some(_)) => Err(RpcError::new(
+            "usage",
+            "--token and --token-file are mutually exclusive",
+            "pass the token one way: --token-file <file> keeps it out of the process list",
+        )),
+        (Some(token), None) => Ok(Some(token)),
+        (None, Some(path)) => Ok(Some(read_token_file(&path)?)),
+        (None, None) => Ok(None),
+    }
 }
 
 /// Which form an append/read takes: host (named log, local call),
@@ -160,9 +227,9 @@ fn form(
         _ => Err(RpcError::new(
             "usage",
             format!(
-                "{verb} needs a log name (host), --invite with --token (member LAN), or --endpoint with --log-id and --token (member local)"
+                "{verb} needs a log name (host), --invite with --token-file (member LAN), or --endpoint with --log-id and --token-file (member local)"
             ),
-            format!("hc log {verb} <log> | hc log {verb} --invite '<hc-log://…>' --token <token>"),
+            format!("hc log {verb} <log> | hc log {verb} --invite '<hc-log://…>' --token-file <file>"),
         )),
     }
 }
@@ -208,22 +275,69 @@ pub(super) fn log(action: LogCmd, call: impl Fn(&str, Value) -> Result<Value, Rp
             Out { json: r, human }
         }
         LogCmd::Member(args) => {
-            let r = call(
+            // Open the token file before issuing: a path that
+            // cannot be created (exists, unwritable) fails here,
+            // before a token exists that could only be printed.
+            let token_out = match &args.token_out {
+                Some(path) => Some((
+                    path.clone(),
+                    crate::platform::private_file(std::path::Path::new(path)).map_err(|e| {
+                        RpcError::new(
+                            "usage",
+                            format!("cannot create token file {path}: {e} (it must not already exist)"),
+                            "pick a new path for --token-out",
+                        )
+                    })?,
+                )),
+                None => None,
+            };
+            let issued = call(
                 "log.member_issue",
                 json!({"log": args.log, "label": args.label, "source_ip": args.source_ip, "ttl_seconds": args.ttl}),
-            )?;
+            );
+            let mut r = match issued {
+                Ok(r) => r,
+                Err(e) => {
+                    if let Some((path, _)) = &token_out {
+                        let _ = std::fs::remove_file(path);
+                    }
+                    return Err(e);
+                }
+            };
             let mut human = format!(
-                "member {} {:?} on log {}\nmember token (shown once): {}",
+                "member {} {:?} on log {}",
                 r["member"]["id"].as_str().unwrap_or("?"),
                 r["member"]["label"].as_str().unwrap_or("?"),
                 r["log"].as_str().unwrap_or("?"),
-                r["token"].as_str().unwrap_or("?"),
             );
+            if let Some((path, mut file)) = token_out {
+                use std::io::Write;
+                let token = r["token"].as_str().unwrap_or_default().to_string();
+                file.write_all(token.as_bytes()).and_then(|()| file.write_all(b"\n")).map_err(|e| {
+                    RpcError::new(
+                        "io",
+                        format!(
+                            "member {} was issued but its token could not be written to {path}: {e}; revoke it and reissue",
+                            r["member"]["id"].as_str().unwrap_or("?")
+                        ),
+                        "hc log member-revoke <log> <member>",
+                    )
+                })?;
+                // The token lives in the file only: not in the
+                // human output, not in --json.
+                if let Some(obj) = r.as_object_mut() {
+                    obj.remove("token");
+                    obj.insert("token_file".to_string(), json!(path));
+                }
+                human.push_str(&format!("\nmember token written to {path} (0600, not shown)"));
+            } else {
+                human.push_str(&format!("\nmember token (shown once): {}", r["token"].as_str().unwrap_or("?")));
+            }
             if let Some(invite) = r["invite"].as_str() {
                 human.push_str(&format!("\nlog invite (no secret; send the token separately): {invite}"));
             } else {
                 human.push_str(&format!(
-                    "\nlocal endpoint: {} (member: hc log append --endpoint {} --log-id {} --token <token> --payload-file <file>)",
+                    "\nlocal endpoint: {} (member: hc log append --endpoint {} --log-id {} --token-file <file> --payload-file <file>)",
                     r["endpoint"].as_str().unwrap_or("?"),
                     r["endpoint"].as_str().unwrap_or("?"),
                     r["log"].as_str().unwrap_or("?"),
@@ -243,7 +357,8 @@ pub(super) fn log(action: LogCmd, call: impl Fn(&str, Value) -> Result<Value, Rp
         }
         LogCmd::Append(args) => {
             let payload = read_payload(&args.payload_file)?;
-            let r = match form(args.log, args.invite, args.token, args.endpoint, args.log_id, "append")? {
+            let token = resolve_token(args.token, args.token_file)?;
+            let r = match form(args.log, args.invite, token, args.endpoint, args.log_id, "append")? {
                 Form::Host(log) => call("log.append", json!({"log": log, "payload": payload}))?,
                 Form::Lan(invite, token) => crate::share_lan::log_rpc_lan(
                     &invite,
@@ -265,7 +380,8 @@ pub(super) fn log(action: LogCmd, call: impl Fn(&str, Value) -> Result<Value, Rp
             Out { json: r, human }
         }
         LogCmd::Read(args) => {
-            let r = match form(args.log, args.invite, args.token, args.endpoint, args.log_id, "read")? {
+            let token = resolve_token(args.token, args.token_file)?;
+            let r = match form(args.log, args.invite, token, args.endpoint, args.log_id, "read")? {
                 Form::Host(log) => call("log.read", json!({"log": log, "cursor": args.cursor, "limit": args.limit}))?,
                 Form::Lan(invite, token) => crate::share_lan::log_rpc_lan(
                     &invite,
@@ -316,4 +432,65 @@ pub(super) fn log(action: LogCmd, call: impl Fn(&str, Value) -> Result<Value, Rp
             Out { json: r, human }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("hc-log-token-file-test-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn token_file_trims_newline_and_rejects_empty_oversize_and_junk() {
+        let dir = scratch("read");
+        let path = dir.join("token");
+        let mut file = crate::platform::private_file(&path).unwrap();
+        use std::io::Write;
+        file.write_all(b"hcl_example\n").unwrap();
+        drop(file);
+        assert_eq!(read_token_file(path.to_str().unwrap()).unwrap(), "hcl_example");
+
+        let empty = dir.join("empty");
+        drop(crate::platform::private_file(&empty).unwrap());
+        assert!(read_token_file(empty.to_str().unwrap()).is_err(), "empty");
+
+        let big = dir.join("big");
+        let mut file = crate::platform::private_file(&big).unwrap();
+        file.write_all(&vec![b'x'; TOKEN_FILE_CAP + 1]).unwrap();
+        drop(file);
+        assert!(read_token_file(big.to_str().unwrap()).is_err(), "oversize");
+
+        let junk = dir.join("junk");
+        let mut file = crate::platform::private_file(&junk).unwrap();
+        file.write_all(b"two tokens\n").unwrap();
+        drop(file);
+        assert!(read_token_file(junk.to_str().unwrap()).is_err(), "not one token");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn token_file_readable_by_others_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch("perms");
+        let path = dir.join("token");
+        std::fs::write(&path, "hcl_example\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(read_token_file(path.to_str().unwrap()).is_err());
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(read_token_file(path.to_str().unwrap()).unwrap(), "hcl_example");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn token_and_token_file_are_mutually_exclusive() {
+        assert!(resolve_token(Some("hcl_x".into()), Some("/nope".into())).is_err());
+        assert_eq!(resolve_token(Some("hcl_x".into()), None).unwrap().as_deref(), Some("hcl_x"));
+        assert_eq!(resolve_token(None, None).unwrap(), None);
+    }
 }
