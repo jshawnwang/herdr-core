@@ -1413,3 +1413,209 @@ pub struct PairingConfirmResult {
     /// Always "confirmed" on success.
     pub state: String,
 }
+
+/// Create a hosted opaque log: a host-owned, host-sequenced
+/// append/read log for scoped members, with no terminal, pane,
+/// layout or core access. Local host only. Entries and member
+/// token hashes persist across a core restart.
+#[derive(Deserialize, JsonSchema)]
+pub struct LogCreateParams {
+    /// Log name, unique on this core (1-64 printable characters).
+    pub name: String,
+    /// Also listen for members over LAN TLS. The result then carries
+    /// an `hc-log://…` invite (no secret; member tokens travel
+    /// separately and are sent only inside fingerprint-verified TLS).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lan: Option<bool>,
+    /// Interface IP for the LAN TLS listener (only with `lan`).
+    /// Default: a private LAN IPv4 address of this host (never
+    /// 0.0.0.0). Persisted, so a restart listens on the same network.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bind: Option<String>,
+}
+
+/// One member of a hosted log as the host sees it. Never the token
+/// or its hash.
+#[derive(Serialize, JsonSchema, Clone)]
+pub struct LogMemberInfo {
+    pub id: String,
+    pub label: String,
+    /// Bound source IP; absent means the token alone authenticates.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_ip: Option<String>,
+    pub created_ms: u64,
+    /// Absent means no expiry (an explicit host choice).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expires_ms: Option<u64>,
+    pub revoked: bool,
+}
+
+/// The LAN TLS listener of a hosted log, when it has one.
+#[derive(Serialize, JsonSchema, Clone)]
+pub struct LogLanInfo {
+    pub addr: String,
+    pub fingerprint: String,
+}
+
+/// One hosted log as the host sees it.
+#[derive(Serialize, JsonSchema, Clone)]
+pub struct LogInfo {
+    pub id: String,
+    pub name: String,
+    /// The log's local endpoint socket path.
+    pub endpoint: String,
+    /// LAN invite (`hc-log://…`, no secret), when the LAN listener
+    /// is up. Address and fingerprint are per core run; after a
+    /// restart this is the current invite to redistribute.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub invite: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lan: Option<LogLanInfo>,
+    pub created_ms: u64,
+    /// Entries in the full history.
+    pub entries: u64,
+    /// Sequence the next append will get.
+    pub next_seq: u64,
+    pub members: Vec<LogMemberInfo>,
+}
+
+#[derive(Serialize, JsonSchema)]
+pub struct LogCreateResult {
+    pub log: LogInfo,
+    /// The log's local endpoint for same-machine members.
+    pub endpoint: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub invite: Option<String>,
+}
+
+/// Issue a member token for one named member of one log. Local host
+/// only. The token is shown once; core keeps only its hash.
+#[derive(Deserialize, JsonSchema)]
+pub struct LogMemberIssueParams {
+    /// The log id, unambiguous prefix, or exact name.
+    pub log: String,
+    /// Member label, named in entries and audit (default "member").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    /// Bind the token to this source IP; appends and reads from any
+    /// other source (including the local socket) are denied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_ip: Option<String>,
+    /// Token lifetime in seconds (default: no expiry; at most 365
+    /// days when the host sets one).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl_seconds: Option<u64>,
+}
+
+#[derive(Serialize, JsonSchema)]
+pub struct LogMemberIssueResult {
+    pub log: String,
+    pub member: LogMemberInfo,
+    /// The member token, shown once. Core keeps only its hash.
+    pub token: String,
+    /// LAN invite (no secret), when the log listens on LAN. Send the
+    /// token separately; it is presented only inside TLS.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub invite: Option<String>,
+    /// The log's local endpoint for same-machine members.
+    pub endpoint: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct LogMemberRevokeParams {
+    /// The log id, unambiguous prefix, or exact name.
+    pub log: String,
+    /// The member id, or an unambiguous prefix of it.
+    pub member: String,
+}
+
+#[derive(Serialize, JsonSchema)]
+pub struct LogMemberRevokeResult {
+    pub log: String,
+    pub revoked: LogMemberInfo,
+}
+
+/// Append one opaque payload (base64, 16 KiB cap decoded, never
+/// parsed or logged). On the log endpoint, `token` authenticates
+/// the member; on the main endpoint the local host appends with no
+/// token. Core assigns the host sequence number.
+#[derive(Deserialize, JsonSchema)]
+pub struct LogAppendParams {
+    /// The log id. On the log endpoint it must name that log.
+    pub log: String,
+    /// Member token (a secret). Required on the log endpoint,
+    /// refused on the main endpoint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token: Option<String>,
+    /// The opaque payload, base64. At most 16 KiB decoded.
+    pub payload: String,
+}
+
+#[derive(Serialize, JsonSchema)]
+pub struct LogAppendResult {
+    pub log: String,
+    /// Host-assigned sequence number of the appended entry.
+    pub seq: u64,
+    pub member_id: String,
+    pub label: String,
+}
+
+/// Read entries after a cursor, in host order. On the log endpoint,
+/// `token` authenticates the member; on the main endpoint the local
+/// host reads with no token. Cursor 0 is the full log.
+#[derive(Deserialize, JsonSchema)]
+pub struct LogReadParams {
+    /// The log id. On the log endpoint it must name that log.
+    pub log: String,
+    /// Member token (a secret). Required on the log endpoint,
+    /// refused on the main endpoint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token: Option<String>,
+    /// Return entries with sequence greater than this (default 0).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<u64>,
+    /// At most this many entries (default 100, capped at 500).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<usize>,
+}
+
+/// One log entry. The payload is opaque bytes, base64.
+#[derive(Serialize, JsonSchema, Clone)]
+pub struct LogEntryInfo {
+    pub seq: u64,
+    pub member_id: String,
+    pub label: String,
+    pub at_ms: u64,
+    pub payload: String,
+}
+
+#[derive(Serialize, JsonSchema)]
+pub struct LogReadResult {
+    pub log: String,
+    pub entries: Vec<LogEntryInfo>,
+    /// Cursor for the next read: the last sequence returned, or the
+    /// cursor asked with when nothing was returned.
+    pub next_cursor: u64,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct LogStatusParams {
+    /// The log id, unambiguous prefix, or exact name.
+    pub log: String,
+}
+
+#[derive(Serialize, JsonSchema)]
+pub struct LogStatusResult {
+    pub log: LogInfo,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct LogDeleteParams {
+    /// The log id, unambiguous prefix, or exact name.
+    pub log: String,
+}
+
+#[derive(Serialize, JsonSchema)]
+pub struct LogDeleteResult {
+    pub deleted: LogInfo,
+}
