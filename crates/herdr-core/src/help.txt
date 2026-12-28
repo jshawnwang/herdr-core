@@ -62,13 +62,14 @@ Sharing
                               terminal access; entries + member
                               tokens survive a core restart
   log member <log> --label L  issue a member token once (that log
-                              only; --source-ip binds it, --ttl)
+                              only; --token-out F writes it to a
+                              new 0600 file, --source-ip, --ttl)
   log member-revoke <log> <member>
                               revoke one member token
   log append <log> --payload-file F
                               host append (member: --invite <invite>
-                              --token <token>, or --endpoint <path>
-                              --log-id <id> --token <token>)
+                              --token-file <file>, or --endpoint
+                              <path> --log-id <id> --token-file F)
   log read <log> [--cursor N] read after cursor, 0 = full history
                               (member forms as append)
   log status|delete <log>     members + current invite / delete log

@@ -182,9 +182,9 @@ share and not a pairing session. Core never parses or logs payloads
 
 ```sh
 hc log create room --lan --json          # + LAN TLS invite (no secret)
-hc log member room --label alice --json  # member token once, that log only
-hc log append --invite 'hc-log://192.168.1.20:51234/<id>?fp=<fp>' --token <token> --payload-file msg.bin --json
-hc log read --invite 'hc-log://192.168.1.20:51234/<id>?fp=<fp>' --token <token> --cursor 0 --json
+hc log member room --label alice --token-out alice.token --json  # token to a new 0600 file, never printed
+hc log append --invite 'hc-log://192.168.1.20:51234/<id>?fp=<fp>' --token-file alice.token --payload-file msg.bin --json
+hc log read --invite 'hc-log://192.168.1.20:51234/<id>?fp=<fp>' --token-file alice.token --cursor 0 --json
 hc log append room --payload-file msg.bin --json   # host, no token
 hc log read room --cursor 0 --json                 # host, full history
 hc log status room --json   # members + current invite, never tokens
@@ -192,8 +192,14 @@ hc log member-revoke room <member>
 hc log delete room
 ```
 
-Member tokens are at least 256 bits, shown once, hash-only at rest,
-revocable, with no expiry by default (the host may set `--ttl`
+Member tokens are at least 256 bits, shown once (or written to a
+new 0600 file with `--token-out`, never printed, and absent from
+`--json`), hash-only at rest. Members present the token with
+`--token-file <file>` (0600, trailing newline trimmed, empty or
+oversize refused) so the secret stays out of argv and the process
+list; `--token <token>` still works for compatibility but is
+visible in the process list, and the two are mutually exclusive.
+Tokens are revocable, with no expiry by default (the host may set `--ttl`
 at issue, at most 365 days), optionally bound to a source IP
 (`--source-ip`); failed
 authentication is rate-limited, and wrong/expired/revoked/cross-log
