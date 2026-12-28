@@ -138,6 +138,22 @@ pub(crate) fn open_secret_temp(path: &Path) -> io::Result<File> {
     open_state_temp(path)
 }
 
+/// Append to a secret file (hosted log history), creating it 0600.
+/// A symlink is refused, never followed into someone else's file.
+pub(crate) fn open_secret_append(path: &Path) -> io::Result<File> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+    let file =
+        std::fs::OpenOptions::new().append(true).create(true).mode(0o600).custom_flags(libc::O_NOFOLLOW).open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.uid() != unsafe { libc::geteuid() } {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "refusing non-owned secret file"));
+    }
+    if meta.mode() & 0o7777 != 0o600 {
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(file)
+}
+
 /// A directory only this user can enter (creates with 0700 without altering an existing dir's mode).
 pub fn private_dir(path: &Path) -> io::Result<()> {
     use std::os::unix::fs::DirBuilderExt;
